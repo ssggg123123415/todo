@@ -1,0 +1,3168 @@
+openapi: 3.1.0
+info:
+  title: 个人待办与生活管理服务 API
+  version: "1.0"
+  description: |
+    D-3 OpenAPI 3.1 契约，v1.0 已冻结（2026-11-28），覆盖 PRD v1.4 的 FR-01 至 FR-11。
+    冻结后任何改动走变更单，列明影响面与受影响产物，经监工签署后才可实施，版本号 +0.1。
+    统一约定：
+    - 所有业务接口携带 X-Api-Version，按大版本对齐；不匹配返回 426 VERSION_UNSUPPORTED。
+    - 全局限流 300 次/分钟；单个 MCP 凭据 60 次/分钟；超限返回 429 RATE_LIMITED。
+    - 错误体统一为 Error；当前大版本内为闭集，新增错误码需升 X-Api-Version 大版本。
+    - 无 Web 密码找回端点；密码重置是服务所在机器的本机运维操作。
+    - 提醒与离线队列均为客户端状态，服务端不提供提醒状态接口。
+    - MCP 的动作矩阵由 D-5 定稿；本文件只声明两种安全方案与端点归属。
+    - MCP 允许的操作逐条声明 sessionToken 与 mcpToken 双安全方案；其余操作仅 sessionToken。
+    - 字段校验统一返回 422 VALIDATION_ERROR；400 仅用于请求本身畸形（非法 JSON、缺少 Content-Type），
+      由 HTTP 层在路由前拒绝，不逐端点声明。
+    - 所有业务写端点在恢复期间返回 409 RESTORE_IN_PROGRESS。
+servers:
+  - url: /api
+security:
+  - sessionToken: []
+tags:
+  - name: system
+    description: 健康检查与初始化状态查询，无需会话。
+  - name: auth
+    description: 初始化、登录、退出与会话查询；不提供密码找回接口。
+  - name: device
+    description: Windows 单设备绑定、解绑请求、确认与取消。
+  - name: today
+    description: 今日聚合视图，各区域独立返回状态；不对 MCP 开放。
+  - name: workspaces
+    description: 工作区的新增、重命名与软删除；属任务模块。
+  - name: projects
+    description: 项目的新增、重命名、跨工作区移动与软删除；属任务模块。
+  - name: tasks
+    description: 任务查询、写入、完成与软删除；推迟通过修改 dueDate/dueTime 表达。
+  - name: capture
+    description: 快速捕获的服务端解析与在线提交；离线路径走同步推送。
+  - name: sync
+    description: 增量拉取与批量推送；六个同步状态均为客户端状态。
+  - name: finance
+    description: 收支记录、初始余额与当前预算；余额与已支出为查询时派生值。
+  - name: health
+    description: 饮食、训练、体重记录与健康目标。
+  - name: modules
+    description: 任务、财务、健康三个模块的启用状态；单行原子更新。
+  - name: mcp
+    description: MCP 凭据的创建、查询与撤销；令牌仅创建时返回一次。动作矩阵见 D-5。
+  - name: backup
+    description: 备份、恢复、JSON 导出与任务查询；仅所有者可用，MCP 一律拒绝。
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      summary: 健康检查（无需鉴权）
+      operationId: getHealth
+      security: []
+      responses:
+        "200":
+          description: 服务可用
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, const: ok}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  /bootstrap:
+    get:
+      tags: [system, auth]
+      summary: 获取初始化与设备状态（无需鉴权）
+      operationId: getBootstrap
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersion"
+      responses:
+        "200":
+          description: 当前状态
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Bootstrap"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  /setup:
+    post:
+      tags: [auth]
+      summary: 初始化所有者（只成功一次）
+      operationId: setupOwner
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersion"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SetupRequest"}
+      responses:
+        "201":
+          description: 初始化成功并返回会话
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SessionResponse"}
+        "409":
+          description: 已完成初始化（ALREADY_INITIALIZED）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: 登录
+      operationId: login
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersion"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: {type: string, minLength: 12, maxLength: 128}
+      responses:
+        "200":
+          description: 登录成功
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SessionResponse"}
+        "401":
+          description: 密码错误
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "423":
+          description: 连续失败 5 次锁定 15 分钟（ACCOUNT_LOCKED）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: 退出登录，当前会话立即失效
+      operationId: logout
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "204": {description: 已退出}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /auth/session:
+    get:
+      tags: [auth]
+      summary: 查询当前会话
+      operationId: getSession
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 会话信息
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owner, device]
+                properties:
+                  owner:
+                    type: object
+                    required: [timezone]
+                    properties:
+                      timezone: {type: string}
+                  device:
+                    oneOf:
+                      - type: "null"
+                      - $ref: "#/components/schemas/Device"
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /owner:
+    patch:
+      tags: [auth]
+      summary: 修改所有者时区
+      description: 必须携带 confirm=true；成功后立即按新时区重算今日、逾期、预算归属与提醒，历史时间保持原值仅按新时区展示。
+      operationId: updateOwner
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [timezone, confirm]
+              properties:
+                timezone: {type: string}
+                confirm: {type: boolean, const: true}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [timezone]
+                properties:
+                  timezone: {type: string}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /device:
+    get:
+      tags: [device]
+      summary: 查询设备绑定状态
+      operationId: getDevice
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 绑定状态
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: "null"
+                  - $ref: "#/components/schemas/Device"
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /device/bind:
+    post:
+      tags: [device]
+      summary: 绑定 Windows 设备（仅一台）
+      operationId: bindDevice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceBindRequest"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "201":
+          description: 绑定成功
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Device"}
+        "409":
+          description: 已有激活设备（DEVICE_ALREADY_BOUND）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /device/unbind-requests:
+    post:
+      tags: [device]
+      summary: 设置页发起解绑（只提交请求）
+      operationId: requestUnbind
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "202":
+          description: 进入解绑待确认
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Device"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: 无激活设备或已存在待确认请求（DEVICE_NOT_BOUND / UNBIND_ALREADY_PENDING）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /device/unbind-requests/current:
+    delete:
+      tags: [device]
+      summary: 取消解绑请求
+      operationId: cancelUnbind
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "204": {description: 已取消}
+        "409":
+          description: 当前无待确认请求
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /device/unbind-confirmations:
+    post:
+      tags: [device]
+      summary: 旧 Windows 客户端确认解绑
+      description: |
+        队列与草稿校验由旧客户端完成，服务端只接收断言并记录。
+        存在未同步内容时客户端不得调用本接口，应本地阻止。
+      operationId: confirmUnbind
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [localQueueEmpty, draftEmpty]
+              properties:
+                localQueueEmpty: {type: boolean}
+                draftEmpty: {type: boolean}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "204": {description: 解绑生效，旧令牌失效}
+        "409":
+          description: 断言为假或当前无待确认请求（LOCAL_DATA_PENDING / UNBIND_NOT_PENDING）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /today:
+    get:
+      tags: [today]
+      summary: 今日聚合（单次聚合，各区域带 status）
+      description: |
+        各区域独立返回状态：ok / unavailable / disabled。
+        停用模块返回 disabled，不返回该模块数据，不视为整体失败。
+        MCP 凭据不可访问本端点（D-5）。
+      operationId: getToday
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: date
+          in: query
+          schema: {type: string, format: date}
+          description: 缺省为所有者时区的今天
+      responses:
+        "200":
+          description: 聚合结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TodayResponse"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: MCP 凭据不可访问
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /workspaces:
+    get:
+      tags: [workspaces]
+      summary: 工作区列表
+      operationId: listWorkspaces
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 工作区列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Workspace"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [workspaces]
+      summary: 创建工作区
+      operationId: createWorkspace
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 50}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Workspace"}
+        "409": {$ref: "#/components/responses/RestoreInProgress"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /workspaces/{workspaceId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      tags: [workspaces]
+      summary: 工作区详情
+      operationId: getWorkspace
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 工作区
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Workspace"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    patch:
+      tags: [workspaces]
+      summary: 重命名工作区
+      operationId: updateWorkspace
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, name]
+              properties:
+                version: {type: integer, minimum: 1}
+                name: {type: string, minLength: 1, maxLength: 50}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Workspace"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    delete:
+      tags: [workspaces]
+      summary: 删除工作区（软删，需无项目）
+      operationId: deleteWorkspace
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "204": {description: 已删除}
+        "409":
+          description: 工作区仍含项目（WORKSPACE_NOT_EMPTY）或版本冲突；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /projects:
+    get:
+      tags: [projects]
+      summary: 项目列表
+      operationId: listProjects
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: workspaceId
+          in: query
+          schema: {type: string}
+      responses:
+        "200":
+          description: 项目列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Project"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [projects]
+      summary: 创建项目
+      operationId: createProject
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspaceId, name]
+              properties:
+                workspaceId: {type: string}
+                name: {type: string, minLength: 1, maxLength: 50}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Project"}
+        "409": {$ref: "#/components/responses/RestoreInProgress"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /projects/{projectId}:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+    get:
+      tags: [projects]
+      summary: 项目详情
+      operationId: getProject
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 项目
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Project"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    patch:
+      tags: [projects]
+      summary: 重命名项目或移动到其他工作区
+      description: 提供 workspaceId 即完成项目跨工作区移动，用于满足删除工作区的前置条件。
+      operationId: updateProject
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: {type: integer, minimum: 1}
+                name: {type: string, minLength: 1, maxLength: 50}
+                workspaceId: {type: string}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Project"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    delete:
+      tags: [projects]
+      summary: 删除项目（软删，需无任务）
+      operationId: deleteProject
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "204": {description: 已删除}
+        "409":
+          description: 项目仍含任务（PROJECT_NOT_EMPTY）或版本冲突；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /tasks:
+    get:
+      tags: [tasks]
+      summary: 任务列表
+      description: |
+        参数组合：scope 决定基础集合，status 在集合内过滤，projectId 仅在 scope=inbox/project 时有意义。
+        | scope | 含义 | status 默认 |
+        | today | 今日到期 | active |
+        | due | 今日 + 逾期，逾期在前 | active |
+        | overdue | 仅逾期 | active |
+        | inbox | 收件箱（projectId 为空） | active |
+        | project | 指定项目 | active |
+        | completed | 已完成 | completed（忽略 status） |
+        | all | 全部未删除 | active |
+        非法或不存在的 projectId 返回空列表，不报错；scope=due 的结果排序与今日页一致。
+      operationId: listTasks
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: scope
+          in: query
+          schema:
+            type: string
+            enum: [today, due, overdue, inbox, project, completed, all]
+            default: today
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, completed]
+          description: 缺省为 active；scope=completed 时固定 completed
+        - name: projectId
+          in: query
+          schema: {type: string}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        "200":
+          description: 任务列表，默认按 dueDate 升序（空值在后）、优先级降序、创建时间升序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Task"}
+                  nextCursor:
+                    oneOf:
+                      - type: "null"
+                      - {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [tasks]
+      summary: 创建任务
+      operationId: createTask
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TaskCreate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+        "409":
+          description: 目标模块已停用（MODULE_DISABLED）；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /tasks/{taskId}:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    get:
+      tags: [tasks]
+      summary: 任务详情
+      operationId: getTask
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 任务
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    patch:
+      tags: [tasks]
+      summary: 修改任务（含推迟：直接改 dueDate/dueTime）
+      operationId: updateTask
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TaskUpdate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    delete:
+      tags: [tasks]
+      summary: 删除任务（软删）
+      operationId: deleteTask
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "204": {description: 已删除}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /tasks/{taskId}/complete:
+    post:
+      tags: [tasks]
+      summary: 完成任务；重复任务在同一事务内生成下一次实例
+      description: |
+        幂等：任务已完成时再次调用返回 200 与首次结果，`alreadyCompleted=true`，
+        不校验 version、不再生成下一次实例、不返回 409。任务处于 active 时按版本校验处理。
+      operationId: completeTask
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/TaskId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: {type: integer, minimum: 1}
+      responses:
+        "200":
+          description: 完成结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [task, alreadyCompleted]
+                properties:
+                  task: {$ref: "#/components/schemas/Task"}
+                  nextTask:
+                    oneOf:
+                      - type: "null"
+                      - $ref: "#/components/schemas/Task"
+                  alreadyCompleted:
+                    type: boolean
+                    description: true 表示本次为重放，返回首次完成结果，未产生新记录
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /tasks/{taskId}/reopen:
+    post:
+      tags: [tasks]
+      summary: 恢复已完成任务
+      description: 仅将状态改回 active；不生成、不删除任何重复任务实例，也不重算 recurrence。
+      operationId: reopenTask
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/TaskId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: {type: integer, minimum: 1}
+      responses:
+        "200":
+          description: 恢复结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /capture/parse:
+    post:
+      tags: [capture]
+      summary: 快速捕获解析（只读，无副作用）
+      description: 仅所有者会话可调用，不对 MCP 开放；本端点跨模块只读，不按模块拦截。
+      operationId: parseCapture
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: {type: string, minLength: 1, maxLength: 2000}
+                now:
+                  type: string
+                  description: 客户端当前时间，缺省用服务器时间；相对时间按所有者时区解析
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 解析结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CaptureParseResult"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /capture/commit:
+    post:
+      tags: [capture]
+      summary: 按解析结果写入（在线快捷路径）
+      description: 跨模块入口；按目标模块判停用，目标模块停用时返回 409 MODULE_DISABLED。
+      operationId: commitCapture
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CaptureCommitRequest"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 写入结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entityType, entityId, entity]
+                properties:
+                  entityType: {type: string}
+                  entityId: {type: string}
+                  entity: {type: object}
+        "409":
+          description: 目标模块已停用（MODULE_DISABLED）；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /sync/pull:
+    get:
+      tags: [sync]
+      summary: 增量拉取变更（含墓碑，仅设备会话）
+      description: |
+        仅 Windows 设备会话可用；Web 会话调用返回 403。
+        客户端维护独立 pull 游标，首次传 sinceSeq=0 即全量；不得用 push 返回的 serverSeq 当游标。
+        覆盖工作区、项目、任务、收支、预算、初始余额、饮食、训练、体重、健康目标、模块开关。
+        客户端按 entityType + entityId + changeSeq 去重。
+      operationId: pullChanges
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: sinceSeq
+          in: query
+          required: true
+          schema: {type: integer, minimum: 0}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 200}
+      responses:
+        "200":
+          description: 变更集
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SyncPullResponse"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 非设备会话（FORBIDDEN，details.reason=device_session_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /sync/push:
+    post:
+      tags: [sync]
+      summary: 批量提交离线操作（预校验 + 串行执行 + 临时 id 映射）
+      description: |
+        仅 Windows 设备会话可用；Web 会话无论是否携带 origin 一律返回 403。
+        1) 整批先预校验（schema、字段、前向临时 id、origin、baseVersion、模块状态）；
+           预校验失败时 0 applied，整批返回 422。
+        2) 预校验通过后按数组顺序串行执行；中途 conflict/rejected 时其后 skipped，
+           已应用操作生效且不回滚。
+        3) create 的 entityId 必须等于 tempId；applied 与 duplicate 的 create 都必须回填正式
+           entityId 并写入 idMappings。
+        4) 服务端只解析同批内前序 create 的临时 id；跨批临时 id 不解析，拆批只能在依赖边界切。
+        5) 仅 applied 与 duplicate 落幂等记录；rejected/conflict/skipped 不落；同一
+           clientOperationId 重放返回首次结果，内容变更必须换新 id。
+        6) payload 为全量替换；delete 不带 payload。
+        7) 版本化实体 update/delete 必带 baseVersion；financeConfig、健康目标、模块开关不带。
+        8) origin 仅 task、ledgerEntry、mealRecord、workoutRecord、weightRecord 必填；
+           工作区、项目、预算、initialBalance、健康目标、模块开关忽略。
+        9) 单批最多 100 个操作，超出 422。
+      operationId: pushChanges
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SyncPushRequest"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 批量结果（含 idMappings，即使部分失败也返回）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SyncPushResponse"}
+        "403":
+          description: 非设备会话（FORBIDDEN，details.reason=device_session_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 正在恢复数据（RESTORE_IN_PROGRESS）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /ledger:
+    get:
+      tags: [finance]
+      summary: 收支列表
+      operationId: listLedger
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: from
+          in: query
+          schema: {type: string, format: date}
+        - name: to
+          in: query
+          schema: {type: string, format: date}
+        - name: type
+          in: query
+          schema: {type: string, enum: [income, expense]}
+        - name: category
+          in: query
+          schema: {type: string}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        "200":
+          description: 收支列表，按 occurredAt 与 id 倒序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/LedgerEntry"}
+                  nextCursor:
+                    oneOf:
+                      - type: "null"
+                      - {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [finance]
+      summary: 新增收支
+      operationId: createLedgerEntry
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/LedgerCreate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建，响应带最新财务聚合
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LedgerWriteResponse"}
+        "409":
+          description: 模块已停用（MODULE_DISABLED）；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /ledger/{entryId}:
+    parameters:
+      - $ref: "#/components/parameters/EntryId"
+    get:
+      tags: [finance]
+      summary: 收支详情
+      operationId: getLedgerEntry
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 记录
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LedgerEntry"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    patch:
+      tags: [finance]
+      summary: 修改收支
+      operationId: updateLedgerEntry
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/LedgerUpdate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果，响应带最新财务聚合
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LedgerWriteResponse"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    delete:
+      tags: [finance]
+      summary: 删除收支（软删）
+      operationId: deleteLedgerEntry
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "204": {description: 已删除}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /finance/config:
+    get:
+      tags: [finance]
+      summary: 查询财务配置（初始余额）
+      operationId: getFinanceConfig
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 配置
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FinanceConfig"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    put:
+      tags: [finance]
+      summary: 设置或清除初始余额（单行原子更新）
+      operationId: putFinanceConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [initialBalanceCents]
+              properties:
+                initialBalanceCents:
+                  oneOf:
+                    - type: "null"
+                    - {type: integer, minimum: -99999999999, maximum: 99999999999}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果，响应带最新财务聚合
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FinanceConfigResponse"}
+        "409": {$ref: "#/components/responses/RestoreInProgress"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /finance/budget:
+    get:
+      tags: [finance]
+      summary: 查询当前预算
+      operationId: getBudget
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 预算，未设置时为 null
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: "null"
+                  - $ref: "#/components/schemas/Budget"
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    put:
+      tags: [finance]
+      summary: 覆盖当前预算（无历史区间）
+      description: 预算存在时必须携带 baseVersion，否则返回 VERSION_CONFLICT。
+      operationId: putBudget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/BudgetUpsert"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果，响应带最新财务聚合
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BudgetWriteResponse"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /finance/summary:
+    get:
+      tags: [finance]
+      summary: 财务聚合（余额与预算）
+      operationId: getFinanceSummary
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 当前余额与预算聚合，与今日页 finance 区块同源
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FinanceAggregate"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /health/meals:
+    get:
+      tags: [health]
+      summary: 饮食记录列表
+      operationId: listMeals
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: date
+          in: query
+          schema: {type: string, format: date}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        "200":
+          description: 记录列表，按 recordedAt 与 id 倒序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/MealRecord"}
+                  nextCursor:
+                    oneOf:
+                      - type: "null"
+                      - {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [health]
+      summary: 新增饮食记录
+      operationId: createMeal
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/MealCreate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/MealRecord"}
+        "409":
+          description: 模块已停用（MODULE_DISABLED）；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /health/meals/{recordId}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    patch:
+      tags: [health]
+      summary: 修改饮食记录
+      operationId: updateMeal
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/MealUpdate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/MealRecord"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    delete:
+      tags: [health]
+      summary: 删除饮食记录（软删）
+      operationId: deleteMeal
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "204": {description: 已删除}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /health/workouts:
+    get:
+      tags: [health]
+      summary: 训练记录列表
+      operationId: listWorkouts
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: date
+          in: query
+          schema: {type: string, format: date}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        "200":
+          description: 记录列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/WorkoutRecord"}
+                  nextCursor:
+                    oneOf:
+                      - type: "null"
+                      - {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [health]
+      summary: 新增训练记录
+      operationId: createWorkout
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkoutCreate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkoutRecord"}
+        "409":
+          description: 模块已停用（MODULE_DISABLED）；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /health/workouts/{recordId}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    patch:
+      tags: [health]
+      summary: 修改训练记录
+      operationId: updateWorkout
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkoutUpdate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkoutRecord"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    delete:
+      tags: [health]
+      summary: 删除训练记录（软删）
+      operationId: deleteWorkout
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "204": {description: 已删除}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /health/weights:
+    get:
+      tags: [health]
+      summary: 体重记录列表
+      operationId: listWeights
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: date
+          in: query
+          schema: {type: string, format: date}
+          description: 按所有者时区切日；与饮食、训练的当日规则一致
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        "200":
+          description: 记录列表，按 recordedAt 与 id 倒序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/WeightRecord"}
+                  nextCursor:
+                    oneOf:
+                      - type: "null"
+                      - {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [health]
+      summary: 新增体重记录
+      operationId: createWeight
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WeightCreate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WeightRecord"}
+        "409":
+          description: 模块已停用（MODULE_DISABLED）；恢复期间为 RESTORE_IN_PROGRESS
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /health/weights/{recordId}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    patch:
+      tags: [health]
+      summary: 修改体重记录
+      operationId: updateWeight
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WeightUpdate"}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WeightRecord"}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    delete:
+      tags: [health]
+      summary: 删除体重记录（软删）
+      operationId: deleteWeight
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "204": {description: 已删除}
+        "409": {$ref: "#/components/responses/ConflictOrRestore"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /health/goal:
+    get:
+      tags: [health]
+      summary: 查询健康目标
+      operationId: getHealthGoal
+      security:
+        - sessionToken: []
+        - mcpToken: []
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 目标
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HealthGoal"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/ModuleDisabled"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    put:
+      tags: [health]
+      summary: 设置健康目标（单行覆盖，不回溯历史）
+      operationId: putHealthGoal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mealCountTarget, workoutMinutesTarget]
+              properties:
+                mealCountTarget:
+                  oneOf:
+                    - type: "null"
+                    - {type: integer, minimum: 1}
+                workoutMinutesTarget:
+                  oneOf:
+                    - type: "null"
+                    - {type: integer, minimum: 1, maximum: 1440}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HealthGoal"}
+        "409": {$ref: "#/components/responses/RestoreInProgress"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /modules:
+    get:
+      tags: [modules]
+      summary: 模块开关状态
+      operationId: listModules
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 三个模块的状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/ModuleSetting"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /modules/{module}:
+    patch:
+      tags: [modules]
+      summary: 启用或停用模块（单行原子更新）
+      operationId: updateModule
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: module
+          in: path
+          required: true
+          schema: {type: string, enum: [tasks, finance, health]}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: {type: boolean}
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ModuleSetting"}
+        "409":
+          description: 正在恢复数据（RESTORE_IN_PROGRESS）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /mcp/credentials:
+    get:
+      tags: [mcp]
+      summary: 凭据列表（仅所有者）
+      operationId: listCredentials
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 凭据列表，不返回令牌
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Credential"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [mcp]
+      summary: 创建凭据（令牌仅本次返回）
+      operationId: createCredential
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, modules, actions]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 50}
+                modules:
+                  type: array
+                  minItems: 1
+                  uniqueItems: true
+                  items: {type: string, enum: [tasks, finance, health]}
+                actions:
+                  type: array
+                  minItems: 1
+                  uniqueItems: true
+                  items: {type: string, enum: [read, create, update]}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: 已创建，token 仅此一次返回
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [credential, token]
+                properties:
+                  credential: {$ref: "#/components/schemas/Credential"}
+                  token: {type: string}
+        "409":
+          description: 未撤销凭据已达 20 个（CREDENTIAL_LIMIT_REACHED）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /mcp/credentials/{credentialId}:
+    delete:
+      tags: [mcp]
+      summary: 撤销凭据（立即生效，保留记录）
+      operationId: revokeCredential
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: credentialId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "204": {description: 已撤销}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /backups:
+    get:
+      tags: [backup]
+      summary: 备份列表（仅所有者）
+      operationId: listBackups
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 备份列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, directoryInfo]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Backup"}
+                  directoryInfo: {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    post:
+      tags: [backup]
+      summary: 立即备份
+      description: 备份进行中再次请求返回 409 BACKUP_IN_PROGRESS；正在恢复时返回 409 RESTORE_IN_PROGRESS。
+      operationId: createBackup
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "202":
+          description: 备份任务
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: 正在恢复或正在备份（RESTORE_IN_PROGRESS / BACKUP_IN_PROGRESS）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /backups/{backupId}/download:
+    get:
+      tags: [backup]
+      summary: 下载备份文件（不改变服务端备份）
+      operationId: downloadBackup
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: backupId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: 备份文件
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /backups/{backupId}/restore:
+    post:
+      tags: [backup]
+      summary: 从服务端备份恢复（需二次确认）
+      description: 服务端先生成 pre_restore 回滚快照再恢复；期间业务写入返回 RESTORE_IN_PROGRESS；成功后 syncEpoch 加 1。
+      operationId: restoreBackup
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: backupId
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm: {type: boolean, const: true}
+      responses:
+        "202":
+          description: 恢复任务
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: 已有恢复进行中、正在备份或备份不可恢复（RESTORE_IN_PROGRESS / BACKUP_IN_PROGRESS / RESTORE_REJECTED）；格式或 schema 版本不兼容时返回 RESTORE_REJECTED
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /backups/upload-restore:
+    post:
+      tags: [backup]
+      summary: 上传备份文件并恢复
+      operationId: uploadRestore
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, confirm]
+              properties:
+                file: {type: string, format: binary}
+                confirm: {type: boolean, const: true}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "202":
+          description: 恢复任务
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: 正在恢复、正在备份或文件校验失败（RESTORE_IN_PROGRESS / BACKUP_IN_PROGRESS / RESTORE_REJECTED）；格式或 schema 版本不兼容时返回 RESTORE_REJECTED
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /jobs/{jobId}:
+    get:
+      tags: [backup]
+      summary: 查询备份/恢复/导出任务
+      operationId: getJob
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: jobId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: 任务状态
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /backups/config:
+    get:
+      tags: [backup]
+      summary: 查询备份目录配置
+      operationId: getBackupConfig
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+      responses:
+        "200":
+          description: 当前目录与可写状态
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BackupConfig"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+    put:
+      tags: [backup]
+      summary: 修改备份目录
+      description: 写入前校验目录可写；成功后旧目录记入 previousDirectory。
+      operationId: putBackupConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [directory]
+              properties:
+                directory: {type: string}
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 更新结果
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BackupConfig"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: 正在备份或恢复（BACKUP_IN_PROGRESS / RESTORE_IN_PROGRESS）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /jobs:
+    get:
+      tags: [backup]
+      summary: 查询备份/恢复/导出任务
+      operationId: listJobs
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: kind
+          in: query
+          schema: {type: string, enum: [backup, restore, export]}
+        - name: state
+          in: query
+          schema: {type: string, enum: [running, succeeded, failed, restore_failed]}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 50, default: 20}
+      responses:
+        "200":
+          description: 任务列表，按 createdAt 倒序；含当前恢复任务
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Job"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+  /export:
+    get:
+      tags: [backup]
+      summary: 导出 JSON 只读快照并下载
+      description: 仅导出业务数据、预算与目标、模块开关；不含密码、会话、MCP 凭据与设备绑定。不支持导入。
+      operationId: exportJson
+      parameters:
+        - $ref: "#/components/parameters/ApiVersionRequired"
+        - name: format
+          in: query
+          required: true
+          schema: {type: string, enum: [json]}
+      responses:
+        "200":
+          description: JSON 快照文件
+          headers:
+            Content-Disposition:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: 正在恢复数据（RESTORE_IN_PROGRESS）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "426": {$ref: "#/components/responses/VersionUnsupported"}
+components:
+  securitySchemes:
+    sessionToken:
+      type: http
+      scheme: bearer
+      description: 所有者会话不透明令牌，每次请求校验；退出、重置、解绑后立即失效。
+    mcpToken:
+      type: http
+      scheme: bearer
+      description: |
+        MCP 凭据令牌；模块与动作范围见 D-5。不可访问设置、备份、设备、今日聚合与 capture/parse。
+        服务端缓存 TTL 为 0，每请求查库，撤销立即生效。
+  parameters:
+    ApiVersion:
+      name: X-Api-Version
+      in: header
+      required: false
+      schema: {type: string, pattern: "^[0-9]+$"}
+      description: 大版本号；缺省按服务端当前大版本处理，不匹配返回 426。
+    ApiVersionRequired:
+      name: X-Api-Version
+      in: header
+      required: true
+      schema: {type: string, pattern: "^[0-9]+$"}
+      description: 由客户端壳层统一注入；业务端点必填，缺失返回 422
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: {type: string, minLength: 1, maxLength: 128}
+      description: 非幂等写端点使用；MCP 必填。作用域为 owner+路由+key，同键并发以唯一约束兜底并返回首次结果
+    WorkspaceId:
+      name: workspaceId
+      in: path
+      required: true
+      schema: {type: string}
+    ProjectId:
+      name: projectId
+      in: path
+      required: true
+      schema: {type: string}
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      schema: {type: string}
+    EntryId:
+      name: entryId
+      in: path
+      required: true
+      schema: {type: string}
+    RecordId:
+      name: recordId
+      in: path
+      required: true
+      schema: {type: string}
+  responses:
+    Unauthorized:
+      description: 未认证或会话失效（UNAUTHORIZED）
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Forbidden:
+      description: 无权限（FORBIDDEN），含 MCP 动作不足
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    NotFound:
+      description: 资源不存在（NOT_FOUND）
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Gone:
+      description: 记录已删除（GONE），不复活
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    ConflictOrRestore:
+      description: |
+        三种业务拒绝共用 409：版本不匹配（VERSION_CONFLICT，返回服务端记录、本地记录与冲突字段）、
+        模块停用（MODULE_DISABLED）、正在恢复数据（RESTORE_IN_PROGRESS）。
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/ConflictError"
+              - $ref: "#/components/schemas/Error"
+    RestoreInProgress:
+      description: 正在恢复数据，业务写入被拒绝（RESTORE_IN_PROGRESS）
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    ModuleDisabled:
+      description: 模块已停用（MODULE_DISABLED）；对会话与 MCP 一致，读与写都拒绝
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    ValidationError:
+      description: 字段校验失败（VALIDATION_ERROR），带 field
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    TooManyRequests:
+      description: 超限（RATE_LIMITED）。全局 300 次/分钟，单 MCP 凭据 60 次/分钟
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    VersionUnsupported:
+      description: 客户端大版本不受支持（VERSION_UNSUPPORTED）；客户端提示更新，仍可离线只读
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - UNAUTHORIZED
+            - FORBIDDEN
+            - NOT_FOUND
+            - VALIDATION_ERROR
+            - VERSION_CONFLICT
+            - GONE
+            - MODULE_DISABLED
+            - ALREADY_INITIALIZED
+            - ACCOUNT_LOCKED
+            - DEVICE_ALREADY_BOUND
+            - DEVICE_NOT_BOUND
+            - UNBIND_ALREADY_PENDING
+            - UNBIND_NOT_PENDING
+            - LOCAL_DATA_PENDING
+            - RATE_LIMITED
+            - VERSION_UNSUPPORTED
+            - WORKSPACE_NOT_EMPTY
+            - PROJECT_NOT_EMPTY
+            - CREDENTIAL_LIMIT_REACHED
+            - BACKUP_IN_PROGRESS
+            - RESTORE_IN_PROGRESS
+            - RESTORE_REJECTED
+            - RESTORE_FAILED
+            - INTERNAL_ERROR
+        message: {type: string}
+        field:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        details:
+          type: object
+          additionalProperties: true
+    ConflictError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          required: [serverRecord, clientRecord, conflictFields]
+          properties:
+            serverRecord: {type: object}
+            clientRecord: {type: object}
+            conflictFields:
+              type: array
+              items: {type: string}
+    Bootstrap:
+      type: object
+      required: [state, timezone, serverTime]
+      properties:
+        state: {type: string, enum: [uninitialized, unverified, verified]}
+        timezone:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        device:
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/Device"
+        serverTime: {type: string, format: date-time}
+    SetupRequest:
+      type: object
+      required: [password, confirmPassword, timezone]
+      properties:
+        password: {type: string, minLength: 12, maxLength: 128}
+        confirmPassword: {type: string, minLength: 12, maxLength: 128}
+        timezone: {type: string}
+    SessionResponse:
+      type: object
+      required: [token, createdAt]
+      properties:
+        token: {type: string}
+        createdAt: {type: string, format: date-time}
+        owner:
+          type: object
+          properties:
+            timezone: {type: string}
+    Device:
+      type: object
+      required: [id, displayName, platform, status, boundAt]
+      properties:
+        id: {type: string}
+        displayName: {type: string}
+        platform: {type: string, const: windows}
+        status: {type: string, enum: [active, pending_unbind, unbound]}
+        boundAt: {type: string, format: date-time}
+        unbindRequestedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+    DeviceBindRequest:
+      type: object
+      required: [deviceKey, displayName]
+      properties:
+        deviceKey: {type: string}
+        displayName: {type: string, minLength: 1, maxLength: 50}
+    Workspace:
+      type: object
+      required: [id, name, version, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        version: {type: integer}
+        deletedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Project:
+      type: object
+      required: [id, workspaceId, name, version, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        workspaceId: {type: string}
+        name: {type: string}
+        version: {type: integer}
+        deletedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Task:
+      type: object
+      required: [id, title, priority, status, recurrenceRule, version, source, createdSource, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        projectId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        seriesId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        occurrenceDate:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+        title: {type: string}
+        dueDate:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+        dueTime:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        priority: {type: string, enum: [none, low, medium, high]}
+        notes:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        status: {type: string, enum: [active, completed]}
+        completedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        recurrenceRule: {type: string, enum: [none, daily, weekly, monthly]}
+        recurrenceUntil:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+        version: {type: integer}
+        deletedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        source:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 最近一次写入来源
+        createdSource:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 首次写入来源，不随后续修改变化
+        credentialName:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    TaskCreate:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 200}
+        projectId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        dueDate:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+        dueTime:
+          oneOf:
+            - type: "null"
+            - {type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$"}
+        priority: {type: string, enum: [none, low, medium, high], default: none}
+        notes:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 10000}
+        recurrenceRule: {type: string, enum: [none, daily, weekly, monthly], default: none}
+        recurrenceUntil:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+        seriesId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 离线创建重复任务时由客户端提供，服务端原样保存；缺省由服务端生成。
+    TaskUpdate:
+      type: object
+      required: [version]
+      properties:
+        version: {type: integer, minimum: 1}
+        title: {type: string, minLength: 1, maxLength: 200}
+        projectId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        dueDate:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+        dueTime:
+          oneOf:
+            - type: "null"
+            - {type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$"}
+        priority: {type: string, enum: [none, low, medium, high]}
+        notes:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 10000}
+        recurrenceRule: {type: string, enum: [none, daily, weekly, monthly]}
+        recurrenceUntil:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+    TodayResponse:
+      type: object
+      required: [date, timezone, tasks, finance, health]
+      properties:
+        date: {type: string, format: date}
+        timezone: {type: string}
+        tasks:
+          type: object
+          required: [status]
+          properties:
+            status: {type: string, enum: [ok, unavailable, disabled]}
+            items:
+              type: array
+              items: {$ref: "#/components/schemas/Task"}
+            total: {type: integer}
+            error:
+              oneOf:
+                - type: "null"
+                - {$ref: "#/components/schemas/Error"}
+        finance:
+          type: object
+          required: [status]
+          properties:
+            status: {type: string, enum: [ok, unavailable, disabled]}
+            balanceCents:
+              oneOf:
+                - type: "null"
+                - {type: integer}
+            needsSetup: {type: boolean}
+            budget:
+              oneOf:
+                - type: "null"
+                - type: object
+                  required: [status, amountCents]
+                  properties:
+                    status: {type: string, enum: [not_started, active, ended]}
+                    amountCents: {type: integer}
+                    spentCents:
+                      oneOf:
+                        - type: "null"
+                        - {type: integer}
+                    remainingCents:
+                      oneOf:
+                        - type: "null"
+                        - {type: integer}
+            error:
+              oneOf:
+                - type: "null"
+                - {$ref: "#/components/schemas/Error"}
+        health:
+          type: object
+          required: [status]
+          properties:
+            status: {type: string, enum: [ok, unavailable, disabled]}
+            mealCountTarget:
+              oneOf:
+                - type: "null"
+                - {type: integer}
+            mealCountActual: {type: integer}
+            workoutMinutesTarget:
+              oneOf:
+                - type: "null"
+                - {type: integer}
+            workoutMinutesActual: {type: integer}
+            latestWeight:
+              oneOf:
+                - type: "null"
+                - type: object
+                  required: [weightX10, recordedAt]
+                  properties:
+                    weightX10: {type: integer}
+                    recordedAt: {type: string, format: date-time}
+            error:
+              oneOf:
+                - type: "null"
+                - {$ref: "#/components/schemas/Error"}
+    CaptureParseResult:
+      oneOf:
+        - $ref: "#/components/schemas/CaptureTaskParseResult"
+        - $ref: "#/components/schemas/CaptureFinanceParseResult"
+        - $ref: "#/components/schemas/CaptureHealthParseResult"
+        - $ref: "#/components/schemas/CaptureUnknownParseResult"
+    CaptureTaskFields:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 200}
+        dueDate:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date}
+        dueTime:
+          oneOf:
+            - type: "null"
+            - {type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$"}
+        priority:
+          oneOf:
+            - type: "null"
+            - {type: string, enum: [none, low, medium, high]}
+        projectName:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 50}
+    CaptureFinanceFields:
+      type: object
+      required: [type, content]
+      properties:
+        type: {type: string, enum: [income, expense]}
+        amountCents:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1, maximum: 99999999999}
+        content: {type: string, minLength: 1, maxLength: 200}
+        category:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 30}
+        occurredAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+    CaptureHealthFields:
+      type: object
+      required: [kind, content]
+      properties:
+        kind: {type: string, enum: [meal, workout, weight]}
+        mealType:
+          oneOf:
+            - type: "null"
+            - {type: string, enum: [breakfast, lunch, dinner, snack]}
+        content:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 500}
+        durationMinutes:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1, maximum: 1440}
+        weightX10:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1, maximum: 5000}
+        recordedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+    CaptureTaskParseResult:
+      type: object
+      required: [raw, module, fields, missing, ambiguous, moduleEnabled]
+      properties:
+        raw: {type: string}
+        module: {type: string, const: tasks}
+        fields: {$ref: "#/components/schemas/CaptureTaskFields"}
+        missing:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [title, dueDate, dueTime, priority, projectName]}
+        ambiguous:
+          type: array
+          items:
+            type: object
+            required: [field, options]
+            properties:
+              field: {type: string, enum: [title, dueDate, dueTime, priority, projectName]}
+              options:
+                type: array
+                items:
+                  type: object
+                  required: [value, label]
+                  properties:
+                    value: {type: string}
+                    label: {type: string}
+        moduleEnabled: {type: boolean}
+    CaptureFinanceParseResult:
+      type: object
+      required: [raw, module, fields, missing, ambiguous, moduleEnabled]
+      properties:
+        raw: {type: string}
+        module: {type: string, const: finance}
+        fields: {$ref: "#/components/schemas/CaptureFinanceFields"}
+        missing:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [type, amountCents, content, category, occurredAt]}
+        ambiguous:
+          type: array
+          items:
+            type: object
+            required: [field, options]
+            properties:
+              field: {type: string, enum: [type, amountCents, content, category, occurredAt]}
+              options:
+                type: array
+                items:
+                  type: object
+                  required: [value, label]
+                  properties:
+                    value: {type: string}
+                    label: {type: string}
+        moduleEnabled: {type: boolean}
+    CaptureHealthParseResult:
+      type: object
+      required: [raw, module, fields, missing, ambiguous, moduleEnabled]
+      properties:
+        raw: {type: string}
+        module: {type: string, const: health}
+        fields: {$ref: "#/components/schemas/CaptureHealthFields"}
+        missing:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [kind, mealType, content, durationMinutes, weightX10, recordedAt]}
+        ambiguous:
+          type: array
+          items:
+            type: object
+            required: [field, options]
+            properties:
+              field: {type: string, enum: [kind, mealType, content, durationMinutes, weightX10, recordedAt]}
+              options:
+                type: array
+                items:
+                  type: object
+                  required: [value, label]
+                  properties:
+                    value: {type: string}
+                    label: {type: string}
+        moduleEnabled: {type: boolean}
+    CaptureUnknownParseResult:
+      type: object
+      required: [raw, module, fields, missing, ambiguous, moduleEnabled]
+      properties:
+        raw: {type: string}
+        module: {type: "null"}
+        fields:
+          type: object
+          additionalProperties: true
+        missing:
+          type: array
+          items: {type: string}
+        ambiguous:
+          type: array
+          items:
+            type: object
+            required: [field, options]
+            properties:
+              field: {type: string}
+              options:
+                type: array
+                items:
+                  type: object
+                  required: [value, label]
+                  properties:
+                    value: {type: string}
+                    label: {type: string}
+        moduleEnabled: {type: boolean}
+    CaptureCommitRequest:
+      type: object
+      required: [module, fields]
+      properties:
+        module: {type: string, enum: [tasks, finance, health]}
+        fields:
+          oneOf:
+            - $ref: "#/components/schemas/CaptureTaskFields"
+            - $ref: "#/components/schemas/CaptureFinanceFields"
+            - $ref: "#/components/schemas/CaptureHealthFields"
+          description: 必须与 module 对应的字段结构一致
+    SyncPullResponse:
+      type: object
+      required: [nextSeq, hasMore, changes, serverTime, syncEpoch]
+      properties:
+        nextSeq: {type: integer}
+        hasMore: {type: boolean}
+        syncEpoch:
+          type: integer
+          description: 同步纪元；恢复成功即 +1。与客户端保存值不一致时清游标全量重拉并丢弃离线队列
+        serverTime: {type: string, format: date-time}
+        changes:
+          type: array
+          items:
+            type: object
+            required: [entityType, entityId, op, changeSeq]
+            properties:
+              entityType:
+                type: string
+                enum: [workspace, project, task, ledgerEntry, budget, financeConfig, mealRecord, workoutRecord, weightRecord, healthGoal, moduleSetting]
+              entityId: {type: string}
+              op: {type: string, enum: [upsert, delete]}
+              changeSeq: {type: integer}
+              version:
+                oneOf:
+                  - type: "null"
+                  - {type: integer}
+              entity:
+                oneOf:
+                  - type: "null"
+                  - {type: object}
+    SyncPushRequest:
+      type: object
+      required: [clientBatchId, operations]
+      properties:
+        clientBatchId: {type: string}
+        operations:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/SyncOperation"}
+    SyncOperation:
+      type: object
+      required: [clientOperationId, entityType, action]
+      properties:
+        clientOperationId: {type: string, description: 客户端 UUID 幂等键}
+        entityType:
+          type: string
+          enum: [workspace, project, task, ledgerEntry, budget, financeConfig, mealRecord, workoutRecord, weightRecord, healthGoal, moduleSetting]
+        action: {type: string, enum: [create, update, delete]}
+        origin:
+          type: string
+          enum: [windows_capture, windows_detail]
+          description: |
+            操作来源，决定写入记录的 source。仅 task、ledgerEntry、mealRecord、
+            workoutRecord、weightRecord 的 create/update 必填；delete、工作区、项目、
+            预算、initialBalance、健康目标、模块开关忽略。
+        entityId:
+          type: string
+          description: create 时必须等于 tempId；update/delete 为正式 id 或同批前序临时 id。单例实体固定为 owner，模块开关为模块名（tasks/finance/health）
+        tempId:
+          type: string
+          description: create 必填，客户端本地临时标识
+        baseVersion:
+          type: integer
+          description: update/delete 版本化实体必填；financeConfig、健康目标、模块开关不带
+        payload:
+          description: update 为全量替换；delete 禁止携带
+          oneOf:
+            - $ref: "#/components/schemas/WorkspacePayload"
+            - $ref: "#/components/schemas/ProjectPayload"
+            - $ref: "#/components/schemas/TaskCreate"
+            - $ref: "#/components/schemas/LedgerCreate"
+            - $ref: "#/components/schemas/BudgetUpsert"
+            - $ref: "#/components/schemas/FinanceConfigPayload"
+            - $ref: "#/components/schemas/MealCreate"
+            - $ref: "#/components/schemas/WorkoutCreate"
+            - $ref: "#/components/schemas/WeightCreate"
+            - $ref: "#/components/schemas/HealthGoalPayload"
+            - $ref: "#/components/schemas/ModuleSettingPayload"
+    SyncPushResponse:
+      type: object
+      required: [clientBatchId, results, idMappings, serverSeq, serverTime, syncEpoch]
+      properties:
+        clientBatchId: {type: string}
+        syncEpoch:
+          type: integer
+          description: 同 pull；不一致时客户端清游标、全量重拉并丢弃离线队列
+        serverSeq: {type: integer, description: 本批实际分配的最大 changeSeq；本批无新分配时沿用原值，不推进}
+        serverTime: {type: string, format: date-time}
+        idMappings:
+          type: array
+          items:
+            type: object
+            required: [tempId, entityId, entityType]
+            properties:
+              tempId: {type: string}
+              entityId: {type: string}
+              entityType: {type: string}
+        results:
+          type: array
+          items:
+            type: object
+            required: [clientOperationId, status]
+            properties:
+              clientOperationId: {type: string}
+              status: {type: string, enum: [applied, duplicate, conflict, rejected, skipped]}
+              entityType: {type: string}
+              tempId:
+                oneOf:
+                  - type: "null"
+                  - {type: string}
+              entityId:
+                oneOf:
+                  - type: "null"
+                  - {type: string}
+              version:
+                oneOf:
+                  - type: "null"
+                  - {type: integer}
+              entity:
+                oneOf:
+                  - type: "null"
+                  - {type: object}
+              conflict:
+                oneOf:
+                  - type: "null"
+                  - type: object
+                    required: [serverRecord, clientRecord, conflictFields]
+                    properties:
+                      serverRecord: {type: object}
+                      clientRecord: {type: object}
+                      conflictFields:
+                        type: array
+                        items: {type: string}
+              error:
+                oneOf:
+                  - type: "null"
+                  - {$ref: "#/components/schemas/Error"}
+    LedgerEntry:
+      type: object
+      required: [id, type, amountCents, content, occurredAt, version, source, createdSource, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        type: {type: string, enum: [income, expense]}
+        amountCents: {type: integer, minimum: 1, maximum: 99999999999}
+        content: {type: string}
+        category:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        occurredAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        version: {type: integer}
+        deletedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        source:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 最近一次写入来源
+        createdSource:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 首次写入来源，不随后续修改变化
+        credentialName:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    LedgerCreate:
+      type: object
+      required: [type, amountCents, content, occurredAt]
+      properties:
+        type: {type: string, enum: [income, expense]}
+        amountCents: {type: integer, minimum: 1, maximum: 99999999999}
+        content: {type: string, minLength: 1, maxLength: 200}
+        category:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 30}
+        occurredAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 2000}
+    LedgerUpdate:
+      type: object
+      required: [version]
+      properties:
+        version: {type: integer, minimum: 1}
+        type: {type: string, enum: [income, expense]}
+        amountCents: {type: integer, minimum: 1, maximum: 99999999999}
+        content: {type: string, minLength: 1, maxLength: 200}
+        category:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 30}
+        occurredAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 2000}
+    FinanceConfig:
+      type: object
+      required: [initialBalanceCents]
+      properties:
+        initialBalanceCents:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: -99999999999, maximum: 99999999999}
+    Budget:
+      type: object
+      required: [amountCents, startDate, endDate, version]
+      properties:
+        amountCents: {type: integer, minimum: 1, maximum: 99999999999}
+        startDate: {type: string, format: date}
+        endDate: {type: string, format: date}
+        version: {type: integer}
+    BudgetUpsert:
+      type: object
+      required: [amountCents, startDate, endDate]
+      properties:
+        amountCents: {type: integer, minimum: 1, maximum: 99999999999}
+        startDate: {type: string, format: date}
+        endDate: {type: string, format: date}
+        baseVersion:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1}
+    HealthGoal:
+      type: object
+      required: [mealCountTarget, workoutMinutesTarget]
+      properties:
+        mealCountTarget:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1}
+        workoutMinutesTarget:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1, maximum: 1440}
+    MealRecord:
+      type: object
+      required: [id, mealType, content, recordedAt, version, source, createdSource, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        mealType: {type: string, enum: [breakfast, lunch, dinner, snack]}
+        content: {type: string}
+        recordedAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        version: {type: integer}
+        deletedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        source:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 最近一次写入来源
+        createdSource:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 首次写入来源，不随后续修改变化
+        credentialName:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 最近一次 MCP 写入的凭据名称；非 MCP 写入后清空
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    MealCreate:
+      type: object
+      required: [mealType, content, recordedAt]
+      properties:
+        mealType: {type: string, enum: [breakfast, lunch, dinner, snack]}
+        content: {type: string, minLength: 1, maxLength: 500}
+        recordedAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 2000}
+    MealUpdate:
+      type: object
+      required: [version]
+      properties:
+        version: {type: integer, minimum: 1}
+        mealType: {type: string, enum: [breakfast, lunch, dinner, snack]}
+        content: {type: string, minLength: 1, maxLength: 500}
+        recordedAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 2000}
+    WorkoutRecord:
+      type: object
+      required: [id, workoutType, durationMinutes, recordedAt, version, source, createdSource, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        workoutType: {type: string}
+        durationMinutes: {type: integer}
+        recordedAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string}
+        version: {type: integer}
+        deletedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        source:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 最近一次写入来源
+        createdSource:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 首次写入来源，不随后续修改变化
+        credentialName:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 最近一次 MCP 写入的凭据名称；非 MCP 写入后清空
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    WorkoutCreate:
+      type: object
+      required: [workoutType, durationMinutes, recordedAt]
+      properties:
+        workoutType: {type: string, minLength: 1, maxLength: 50}
+        durationMinutes: {type: integer, minimum: 1, maximum: 1440}
+        recordedAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 2000}
+    WorkoutUpdate:
+      type: object
+      required: [version]
+      properties:
+        version: {type: integer, minimum: 1}
+        workoutType: {type: string, minLength: 1, maxLength: 50}
+        durationMinutes: {type: integer, minimum: 1, maximum: 1440}
+        recordedAt: {type: string, format: date-time}
+        note:
+          oneOf:
+            - type: "null"
+            - {type: string, maxLength: 2000}
+    WeightRecord:
+      type: object
+      required: [id, weightX10, recordedAt, version, source, createdSource, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        weightX10: {type: integer, minimum: 1, maximum: 5000}
+        recordedAt: {type: string, format: date-time}
+        version: {type: integer}
+        deletedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        source:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 最近一次写入来源
+        createdSource:
+          type: string
+          enum: [web, windows_capture, windows_detail, mcp]
+          description: 首次写入来源，不随后续修改变化
+        credentialName:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 最近一次 MCP 写入的凭据名称；非 MCP 写入后清空
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    WeightCreate:
+      type: object
+      required: [weightX10, recordedAt]
+      properties:
+        weightX10: {type: integer, minimum: 1, maximum: 5000}
+        recordedAt: {type: string, format: date-time}
+    WeightUpdate:
+      type: object
+      required: [version]
+      properties:
+        version: {type: integer, minimum: 1}
+        weightX10: {type: integer, minimum: 1, maximum: 5000}
+        recordedAt: {type: string, format: date-time}
+    ModuleSetting:
+      type: object
+      required: [module, enabled, updatedAt]
+      properties:
+        module: {type: string, enum: [tasks, finance, health]}
+        enabled: {type: boolean}
+        updatedAt: {type: string, format: date-time}
+    Credential:
+      type: object
+      required: [id, name, modules, actions, createdAt, revokedAt]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        modules:
+          type: array
+          items: {type: string, enum: [tasks, finance, health]}
+        actions:
+          type: array
+          items: {type: string, enum: [read, create, update]}
+        createdAt: {type: string, format: date-time}
+        revokedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+    Backup:
+      type: object
+      required: [id, fileName, kind, sizeBytes, backupFormatVersion, schemaVersion, createdAt]
+      properties:
+        id: {type: string}
+        fileName: {type: string}
+        kind: {type: string, enum: [manual, pre_restore]}
+        sizeBytes: {type: integer}
+        container:
+          type: string
+          const: zip
+          description: 备份容器固定为 zip，内含数据库文件与 manifest.json
+        backupFormatVersion:
+          type: integer
+          description: 备份文件容器格式版本；恢复时与当前服务端支持范围比对
+        schemaVersion:
+          type: integer
+          description: 备份内数据库 schema 版本；与当前 schema 不兼容时拒绝恢复
+        createdAt: {type: string, format: date-time}
+    Job:
+      type: object
+      required: [id, kind, state, createdAt]
+      properties:
+        id: {type: string}
+        kind: {type: string, enum: [backup, restore, export]}
+        state: {type: string, enum: [running, succeeded, failed, restore_failed]}
+        progress: {type: integer, minimum: 0, maximum: 100}
+        backupId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 本任务针对或产出的备份文件 id
+        resultBackupId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 任务产出物；备份任务为新备份，恢复任务为 pre_restore 快照
+        createdAt: {type: string, format: date-time}
+        finishedAt:
+          oneOf:
+            - type: "null"
+            - {type: string, format: date-time}
+        error:
+          oneOf:
+            - type: "null"
+            - {$ref: "#/components/schemas/Error"}
+    BackupConfig:
+      type: object
+      required: [directory, writable, previousDirectory]
+      properties:
+        directory: {type: string}
+        writable: {type: boolean}
+        previousDirectory:
+          oneOf:
+            - type: "null"
+            - {type: string}
+    BudgetView:
+      type: object
+      required: [status, amountCents]
+      properties:
+        status: {type: string, enum: [not_started, active, ended]}
+        amountCents: {type: integer}
+        spentCents:
+          oneOf:
+            - type: "null"
+            - {type: integer}
+        remainingCents:
+          oneOf:
+            - type: "null"
+            - {type: integer}
+    FinanceAggregate:
+      type: object
+      required: [balanceCents, needsSetup, budget]
+      properties:
+        balanceCents:
+          oneOf:
+            - type: "null"
+            - {type: integer}
+        needsSetup: {type: boolean}
+        budget:
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/BudgetView"
+    LedgerWriteResponse:
+      allOf:
+        - $ref: "#/components/schemas/LedgerEntry"
+        - type: object
+          required: [aggregate]
+          properties:
+            aggregate: {$ref: "#/components/schemas/FinanceAggregate"}
+    FinanceConfigResponse:
+      allOf:
+        - $ref: "#/components/schemas/FinanceConfig"
+        - type: object
+          required: [aggregate]
+          properties:
+            aggregate: {$ref: "#/components/schemas/FinanceAggregate"}
+    BudgetWriteResponse:
+      allOf:
+        - $ref: "#/components/schemas/Budget"
+        - type: object
+          required: [aggregate]
+          properties:
+            aggregate: {$ref: "#/components/schemas/FinanceAggregate"}
+    WorkspacePayload:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 50}
+    ProjectPayload:
+      type: object
+      required: [workspaceId, name]
+      properties:
+        workspaceId: {type: string}
+        name: {type: string, minLength: 1, maxLength: 50}
+    FinanceConfigPayload:
+      type: object
+      required: [initialBalanceCents]
+      properties:
+        initialBalanceCents:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: -99999999999, maximum: 99999999999}
+    HealthGoalPayload:
+      type: object
+      required: [mealCountTarget, workoutMinutesTarget]
+      properties:
+        mealCountTarget:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1}
+        workoutMinutesTarget:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1, maximum: 1440}
+    ModuleSettingPayload:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: {type: boolean}
