@@ -1,0 +1,88 @@
+:root {
+  color-scheme: light;
+
+  --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "Consolas", "SFMono-Regular", monospace;
+
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 26px;
+  --text-3xl: 34px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 40px;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 999px;
+
+  --color-bg: #f4f6f9;
+  --color-surface: #ffffff;
+  --color-surface-muted: #eff2f6;
+  --color-border: #e2e6ec;
+  --color-border-strong: #c9cfda;
+  --color-text: #1c2330;
+  --color-text-muted: #656e80;
+  --color-text-faint: #8b94a6;
+
+  --color-accent: #3b6cf6;
+  --color-accent-strong: #2a54c8;
+  --color-accent-soft: #e7eeff;
+
+  --color-success: #1c8055;
+  --color-success-soft: #e2f4ea;
+  --color-warning: #976100;
+  --color-warning-soft: #fbecd1;
+  --color-danger: #b4362a;
+  --color-danger-soft: #fbe8e5;
+  --color-info: #2c6a89;
+  --color-info-soft: #e4f0f7;
+
+  --shadow-sm: 0 1px 2px rgba(19, 27, 44, 0.06);
+  --shadow-md: 0 10px 28px rgba(19, 27, 44, 0.08);
+
+  --layout-sidebar: 232px;
+  --layout-content-max: 1180px;
+  --transition: 150ms ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+
+    --color-bg: #10131a;
+    --color-surface: #171b24;
+    --color-surface-muted: #1e2330;
+    --color-border: #293040;
+    --color-border-strong: #3a4256;
+    --color-text: #e6eaf2;
+    --color-text-muted: #9aa3b4;
+    --color-text-faint: #7a8396;
+
+    --color-accent: #6c93ff;
+    --color-accent-strong: #8caaff;
+    --color-accent-soft: #1d294a;
+
+    --color-success: #4fc98d;
+    --color-success-soft: #15301f;
+    --color-warning: #e0a33a;
+    --color-warning-soft: #33270e;
+    --color-danger: #f0837a;
+    --color-danger-soft: #391b18;
+    --color-info: #6fb6d6;
+    --color-info-soft: #112833;
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+    --shadow-md: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }
+}
