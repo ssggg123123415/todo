@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: 个人待办与生活管理服务 API
-  version: "1.0"
+  version: "1.4"
   description: |
-    D-3 OpenAPI 3.1 契约，v1.0 已冻结（2026-11-28），覆盖 PRD v1.4 的 FR-01 至 FR-11。
+    D-3 OpenAPI 3.1 契约，v1.4（2026-11-28 变更单 CR-007），覆盖 PRD v1.4 的 FR-01 至 FR-11。
     冻结后任何改动走变更单，列明影响面与受影响产物，经监工签署后才可实施，版本号 +0.1。
     统一约定：
     - 所有业务接口携带 X-Api-Version，按大版本对齐；不匹配返回 426 VERSION_UNSUPPORTED。
@@ -794,7 +794,7 @@ paths:
     post:
       tags: [tasks]
       summary: 恢复已完成任务
-      description: 仅将状态改回 active；不生成、不删除任何重复任务实例，也不重算 recurrence。
+      description: 仅将状态改回 active；不生成、不删除任何重复任务实例，也不重算 recurrence。任务已是 active 时按幂等成功返回 200 与当前任务，不增加 version、不写 change_seq；版本不符仍返回 409。
       operationId: reopenTask
       security:
         - sessionToken: []
@@ -2004,7 +2004,7 @@ components:
       in: header
       required: true
       schema: {type: string, pattern: "^[0-9]+$"}
-      description: 由客户端壳层统一注入；业务端点必填，缺失返回 422
+      description: 会话写入可选；MCP 写入必填，缺失返回 422。携带时按 owner+路由+key 去重，重放返回首次响应
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -2100,6 +2100,8 @@ components:
         code:
           type: string
           enum:
+            - BAD_REQUEST
+            - METHOD_NOT_ALLOWED
             - UNAUTHORIZED
             - FORBIDDEN
             - NOT_FOUND
@@ -2145,7 +2147,11 @@ components:
               items: {type: string}
     Bootstrap:
       type: object
-      required: [state, timezone, serverTime]
+      description: |
+        三态判定：uninitialized=owner 表为空；unverified=owner 存在但无可验证会话；
+        verified=会话有效。四字段在三态下都必须出现，timezone 与 device 可空但不可缺；
+        unverified 不返回个人数据，本端点不用 401。
+      required: [state, timezone, device, serverTime]
       properties:
         state: {type: string, enum: [uninitialized, unverified, verified]}
         timezone:
@@ -2261,6 +2267,12 @@ components:
           oneOf:
             - type: "null"
             - {type: string, format: date}
+        recurrenceAnchorDay:
+          oneOf:
+            - type: "null"
+            - {type: integer, minimum: 1, maximum: 31}
+          readOnly: true
+          description: 每月重复的锚点日，重复任务非空；非重复恒为 null
         version: {type: integer}
         deletedAt:
           oneOf:
@@ -2282,6 +2294,7 @@ components:
         updatedAt: {type: string, format: date-time}
     TaskCreate:
       type: object
+      description: recurrenceRule 非 none 时 dueDate 必填，否则 422；锚点日取 dueDate 的日号，由服务端维护，不接受客户端指定
       required: [title]
       properties:
         title: {type: string, minLength: 1, maxLength: 200}
@@ -2314,6 +2327,7 @@ components:
           description: 离线创建重复任务时由客户端提供，服务端原样保存；缺省由服务端生成。
     TaskUpdate:
       type: object
+      description: 改为非 none 重复时必须有 dueDate（已有或同请求提供），否则 422；只改规则不换 seriesId、锚点保持不变；同请求改变 dueDate 的日号才重设锚点；仅推迟 dueDate 不重设锚点
       required: [version]
       properties:
         version: {type: integer, minimum: 1}
@@ -2443,6 +2457,16 @@ components:
           oneOf:
             - type: "null"
             - {type: string, maxLength: 50}
+        projectId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 确认表单选中项目时传；优先于 projectName，且必须属于 workspaceId（若提供）
+        workspaceId:
+          oneOf:
+            - type: "null"
+            - {type: string}
+          description: 仅在未提供 projectId 时用于按名称消歧
     CaptureFinanceFields:
       type: object
       required: [type, content]
@@ -2636,6 +2660,23 @@ components:
                 oneOf:
                   - type: "null"
                   - {type: object}
+    TaskSyncPayload:
+      description: |
+        同步推送的任务载荷。全量替换客户端可写字段；id/version/时间戳/来源/occurrenceDate/
+        锚点由服务端维护。create 时 status 必须为 active 且 completedAt 为 null；
+        update 允许 active/completed。active→completed 视为完成，按 PATCH complete 的规则生成
+        下一实例；completed→active 仅恢复状态，不删除已生成实例；同状态不重复生成。
+      allOf:
+        - $ref: "#/components/schemas/TaskCreate"
+        - type: object
+          required: [status]
+          properties:
+            status: {type: string, enum: [active, completed]}
+            completedAt:
+              oneOf:
+                - type: "null"
+                - {type: string, format: date-time}
+              description: status=completed 时必填；status=active 时必须为 null；晚于服务端时间 5 分钟以上返回 422
     SyncPushRequest:
       type: object
       required: [clientBatchId, operations]
@@ -2664,10 +2705,14 @@ components:
             预算、initialBalance、健康目标、模块开关忽略。
         entityId:
           type: string
-          description: create 时必须等于 tempId；update/delete 为正式 id 或同批前序临时 id。单例实体固定为 owner，模块开关为模块名（tasks/finance/health）
+          description: |
+            create 时必须等于 tempId；update/delete 为正式 id 或同批前序临时 id。
+            单例实体例外：budget/financeConfig/healthGoal 固定为 owner，moduleSetting 为模块名，
+            create 时不要求 tempId，也不产生 idMappings。
         tempId:
           type: string
-          description: create 必填，客户端本地临时标识
+          pattern: "^tmp_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          description: 非单例实体 create 必填；固定 tmp_ + 小写 UUIDv4，且必须等于 entityId
         baseVersion:
           type: integer
           description: update/delete 版本化实体必填；financeConfig、健康目标、模块开关不带
@@ -2676,7 +2721,7 @@ components:
           oneOf:
             - $ref: "#/components/schemas/WorkspacePayload"
             - $ref: "#/components/schemas/ProjectPayload"
-            - $ref: "#/components/schemas/TaskCreate"
+            - $ref: "#/components/schemas/TaskSyncPayload"
             - $ref: "#/components/schemas/LedgerCreate"
             - $ref: "#/components/schemas/BudgetUpsert"
             - $ref: "#/components/schemas/FinanceConfigPayload"

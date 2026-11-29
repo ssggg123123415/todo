@@ -1,7 +1,7 @@
 -- =============================================================
--- D-2 建表脚本（v1.0 已冻结，2026-11-28）  SQLite
--- 依据：PRD v1.4；PRD评审答复（1A~4A 与技术口径）；D-1 实体图 v1.0
--- 状态：QA 实跑通过（22 表、28 索引、down 归零、约束生效）；冻结后改动走变更单，经监工签署，版本 +0.1
+-- D-2 建表脚本（v1.1，2026-11-28 变更单 CR-004）  SQLite
+-- 依据：PRD v1.4；PRD评审答复（1A~4A 与技术口径）；D-1 实体图 v1.1
+-- 状态：CR-004 新增 recurrence_anchor_day 与重复必填约束；需 QA 重建库并重跑 up/down；冻结后改动走变更单，经监工签署，版本 +0.1
 -- 约定：
 --   1) 标识符用 TEXT（UUID），便于离线临时 id 映射
 --   2) 时间统一存 UTC ISO-8601 文本（2026-11-28T10:00:00Z），展示按 owner 时区
@@ -120,6 +120,7 @@ CREATE TABLE task (
     completed_at            TEXT,
     recurrence_rule         TEXT NOT NULL DEFAULT 'none' CHECK (recurrence_rule IN ('none','daily','weekly','monthly')),
     recurrence_until        TEXT,
+    recurrence_anchor_day   INTEGER CHECK (recurrence_anchor_day IS NULL OR recurrence_anchor_day BETWEEN 1 AND 31),
     version                 INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
     deleted_at              TEXT,
     source                  TEXT NOT NULL CHECK (source IN ('web','windows_capture','windows_detail','mcp')),
@@ -131,6 +132,8 @@ CREATE TABLE task (
     change_seq              INTEGER NOT NULL,
     CHECK (due_time IS NULL OR due_date IS NOT NULL),
     CHECK (series_id IS NULL OR occurrence_date IS NOT NULL),
+    CHECK ((recurrence_rule = 'none') = (recurrence_anchor_day IS NULL)),
+    CHECK (recurrence_rule = 'none' OR (due_date IS NOT NULL AND series_id IS NOT NULL AND occurrence_date IS NOT NULL)),
     CHECK ((source = 'mcp') = (credential_id IS NOT NULL))
 );
 -- 同序列同计划日期只生成一个未删除实例
