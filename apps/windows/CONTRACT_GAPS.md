@@ -1,0 +1,105 @@
+# 契约差异登记（Windows 客户端）
+
+- 依据：D-4 v1.3、D-7 v1.3（CR-005，2026-11-28）、PRD v1.4、AC、`openapi/openapi.yaml`。
+- 原则：契约冻结，本文件**只登记**实现差异与客户端扩展，不修改 PRD / AC / 契约；确认后由契约方发版，客户端再跟随调整。
+- 范围：仅 `apps/windows`。
+
+## 一、契约已对齐项
+
+| 契约项 | 状态 | 实现 |
+|---|---|---|
+| CR-002：settings.*、app.ready、连接测试闭集错误码 | 已对齐 | 按 D-7 v1.1/1.3 返回 SettingsSnapshot、`{ready:true}` 幂等、ConnectionTestResult 与 9 个错误码 |
+| CR-005：`sync.retry` | 已对齐 | 仅重置 `failed`，不触碰 `conflict`；存在 `submitting` 时返回 `{accepted:false, reason:"running"}` |
+| CR-005：`syncState.counts` | 已对齐 | 固定 `{pending, submitting, failed, conflict, total}`；`pendingCount = pending + conflict` |
+| CR-005：`syncState.state` 优先级 | 已对齐 | `syncing → conflict → failed → pending → offline → synced`；offline 由同步引擎最近一次同步结果驱动，连接测试不再推断 |
+| CR-005：`sync.getQueue` | 已对齐 | 返回 `id/clientOperationId/entityType/entityId/op/state/attemptCount/lastError/createdAt`，并附 `batchId/tempId/conflictFields/nextRetryAt/errorMessage` |
+| CR-005：捕获小窗 | 已对齐 | 620×460 固定尺寸、工具窗口、单实例复用并聚焦、`?compact=1` |
+| CR-005：D-4 §九 本地表 | 已对齐 | `op/attempt_count/result_json`、state `pending/submitting/conflict/failed`；旧库自动迁移（含 `syncing → submitting`） |
+| D-7 §2.8 文案表 | 已对齐 | 壳层文案集中到 `internal/messages`，注入 `__TODO_MESSAGES__`，缺失用英文兜底 |
+
+## 二、仍为客户端扩展（仅登记）
+
+### CAP-GAP-01 快速捕获桥命令
+
+D-7 未定义捕获类命令；当前扩展 `capture.parse/commit/getDraft/saveDraft/clearDraft/close/openMain`。返回值结构对齐 `ParserOutput` 与 D-7 §2.11，附加 `complete/source/pendingConfirmation/unresolved/note`。
+
+- 解析已接服务端：`POST /auth/login` 取会话令牌后调用 `POST /capture/parse`（服务地址按部署约定包含 `/api` 基址），响应按契约 `module/fields/missing/ambiguous/moduleEnabled` 映射。
+- 仅在**网络不可达**或无连接配置时回落本地简化解析，并返回 `source:"local"`、`pendingConfirmation:true`；登录失败、API 版本不兼容、限流等不回退，直接返回闭集错误码。
+- 提交仍只写本地 `sync_queue`，不调用 `/api/capture/commit`；`projectName` 因本地 payload 无 projectId，服务端解析出项目名后仍标记为待确认（`unresolved:"projectName"`），不猜测入队。
+
+### CAP-GAP-02 提醒桥命令与本地表
+
+FR-05 提醒调度为本地能力，契约未定义对应桥命令与本地表：
+
+- `reminders.getState` 返回 `{available, missedCount, nextDueAt, lastError}`（设置页展示用）。
+- 本地新增 `reminder_tasks`、`reminder_fired` 两表；不属于 D-4 三个同步表，也不进入 `/sync`。
+- 通知通过托盘气泡（`Shell_NotifyIcon`）呈现；专注助手/通知总开关的抑制状态无法可靠查询，`available` 仅表示托盘通知组件可用。
+- 任务页已完成/删除已接通：同一事务更新 `local_tasks` 与 `reminder_tasks` 状态，提醒引擎下一轮不再提醒；同步驱动的任务缓存更新仍随 `/sync` 落地。
+
+### CAP-GAP-05 任务页桥命令
+
+D-7 未定义本地任务列表/状态命令；为让本地捕获的任务可完成、删除（并撤销提醒），扩展：
+
+- `tasks.list` 返回 `{items:[{taskId,title,dueDate,dueTime,priority,projectName,status,updatedAt}], total}`，仅来自本地 `local_tasks`，不含已删除。
+- `tasks.setStatus` 入参 `{taskId,status}`，`status ∈ active|completed|deleted`；完成后可恢复，删除不可见。
+- 删除已接同步队列：`create` 仍为 `pending` 时撤销该 create 并只做本地删除；已同步（有正式 id 与 version）时入队 `delete` 并携带 `baseVersion`；从未同步的本地任务只做本地删除。详见 CAP-GAP-07。
+- 完成/恢复仍只改本地 `local_tasks` 与 `reminder_tasks`：`syncTaskPayload` 不含 `status/completedAt`，无法经 `/sync/push` 表达，见 CAP-GAP-07。
+
+### CAP-GAP-03 队列扩展字段
+
+D-7 §2.9 未列出 `batchId/tempId/conflictFields/nextRetryAt/errorMessage`，设置页队列表需要展示这些本地字段，作为附加字段返回，不改变契约字段语义。`response_status` 属于 `local_idempotency`（D-4 §九），不在 `sync_queue` 与 QueuePage 中。
+
+### CAP-GAP-04 offline 判定
+
+`offline` 现由同步引擎驱动：网络错误、超时、5xx 置离线；下一次同步成功清除。`settings.testConnection`、`modules.*` 与 `capture.parse` 的请求结果不再写入离线状态。未配置服务地址或未保存密码时引擎为 `idle`（非离线）。
+
+### CAP-GAP-06 模块开关桥命令
+
+D-7 未定义模块开关类命令；服务端已提供 `GET /modules` 与 `PATCH /modules/{module}`（Bearer + `X-Api-Version:1`，PATCH 支持可选 `Idempotency-Key`），客户端扩展：
+
+- `modules.list` 返回 `{available, reason?, message?, items:[{module,enabled,updatedAt}]}`；模块固定按 `tasks/finance/health` 三条返回。未配置连接、离线或服务不可达时 `available:false` 并带 `reason/message`，设置页据此置灰开关并展示原因；`enabled` 为 `null` 表示尚无服务端状态。
+- `modules.setEnabled` 入参 `{module,enabled}`，返回 `{applied, reason?, message?, pendingCount?, hasDraft?, items}`；`items` 始终为客户端已知的服务端状态，用于失败时以响应为准刷新开关，不做本地乐观更新。
+- 停用前客户端检查本地 `sync_queue` 与捕获草稿，非空时返回 `{applied:false, blocked:true, reason:"LOCAL_DATA_PENDING"}`（服务端无此信息，属客户端职责）。
+- 服务端 409（如 `RESTORE_IN_PROGRESS`）、422、401、429、426 以 `reason=code` + `message` 返回；`bridge` 层仍按闭集错误码透传 `MODULE_DISABLED`，前端统一显示“模块已停用”。
+- 模块停用后前端隐藏对应导航入口；直接访问被停用模块路由时展示“模块已停用”占位，不渲染业务页。
+
+### CAP-GAP-07 同步引擎实现差异
+
+`/sync/pull`、`/sync/push` 按 D-4 v1.3 接入 `internal/syncengine`；以下为实现层差异或契约未覆盖部分：
+
+- **设备会话令牌持久化**：`/sync/*` 仅接受设备会话，而重新登录产生的新会话无法再次绑定已占用设备。客户端在首次绑定成功后用 DPAPI 将令牌保存到本地 `device_session.bin`（与访问密码分离），重启复用；401 时删除令牌并尝试重新登录绑定，若返回 `DEVICE_ALREADY_BOUND` 则提示在 Web 端解绑后重连。设备密钥 `device.key` 本地生成并复用。
+- **任务完成/恢复已入队（CR-007）**：服务端 `syncTaskPayload` 已支持 `status/completedAt`。客户端“完成/恢复”按全量 `update` 入队，payload 带 `title/projectId/dueDate/dueTime/priority/notes/recurrenceRule/recurrenceUntil/seriesId/status/completedAt`；本地投影同步补 `project_id/notes/recurrence_*/series_id/completed_at`，避免全量替换丢字段。完成时客户端**不**再入队“下一次”的 `create`，下一实例由服务端生成并经 `pull` 下发。
+- create 仍待提交时完成/恢复：复用临时 id、`baseVersion=1`，与 create 同批提交，由 `idMappings` 回填后生效；若 create 正在提交，则等待回填后按正式 id 处理。
+- 真实联调已通过（2026-11-29，服务端含 FR-11）：重复任务完成后服务端生成下一实例并经 `pull` 落到本地（次日 due，version=1）；客户端未入队“下一次” create。冲突后保留本地重定基重提成功（v4→v5）。联调设备已解绑，设备槽为空。
+- **墓碑与本地待同步相遇**：D-4 §四对 `410 GONE` 要求“本地标记已删除并移出队列”。按产品要求，删除变更与本地 `pending/submitting/conflict` 操作相遇时**保留队列行**，将其置为 `failed`、`error_code=GONE`、`error_message=记录已删除`，由用户显式放弃；不静默丢弃。推送返回 `rejected + GONE` 时仍按契约移出队列。
+- **推送结果处理**：`applied/duplicate` 出队并回填临时 id；`conflict` 置 `conflict`；`rejected` 置 `failed`（`MODULE_DISABLED` 文案为“模块已停用”）；`skipped` 放回 `pending`。首个非成功结果后本周期停止继续推送。
+- **拆批**：单批 ≤100，仅在依赖边界切分；`create` 与其后引用同一 `tmp_` id 的操作保持同批，避免服务端跨批解析失败。
+- **临时 id 格式**：修正 `capture.NewTempID` 为 `tmp_` + 带连字符 UUIDv4，与服务端 D-4 §三 正则一致（此前为去连字符格式，会被 422）。
+- **`sync.retry`**：同步引擎接入后仍只重置本地 `failed` 行并唤醒引擎，不直接发起网络请求；`conflict` 不重置。
+
+### CAP-GAP-08 冲突处理与 CR-007 捕获消歧
+
+- `sync.resolveConflict` 已接成正式桥命令，参数 `{entityType,entityId,keep}`，`keep ∈ local|server`：
+  - `local`：保留本地队列行内容，用本地投影的最新 `version` 重定基（`base_version`）并置回 `pending`，随后唤醒同步引擎重推。
+  - `server`：直接移除该冲突行，放弃本地操作；服务端版本已由拉取落到本地投影。
+  - 客户端目前只有 `task` 的本地投影，其他实体返回 `{accepted:false,reason:"unsupported_entity"}`；找不到冲突行返回 `{accepted:false,reason:"conflict_not_found"}`。
+  - 依赖该冲突操作的后续队列行不做批量重定基，需用户逐项处理（D-4 要求的级联确认尚未做 UI）。
+- **CR-007 捕获消歧**：`capture.parse` / `capture.commit` 在 D-7 参数基础上增加可选 `projectId`、`workspaceId`（非契约字段扩展）。解析结果保留 `fields.projectId`、`fields.workspaceId`；只有项目名时调用 `GET /projects?workspaceId=` 做唯一匹配，命中才写入 `sync_queue` 的 `projectId`，否则继续保留为草稿/歧义。
+- 设置页冲突卡片提供「保留本地 / 保留服务端」两个入口；捕获预览的项目歧义按工作区选项渲染为可点击选项。
+- **任务完成/恢复**仍等待服务端 CR-007 的 `syncTaskPayload` 补 `status/completedAt`，客户端未伪造 update。
+
+### CAP-GAP-09 内嵌前端来源与壳层边界
+
+- `internal/webapp/dist` **不再手写页面**，只存放 `apps/web` 的构建产物（`index.html` + `assets/index-*.js/css`）。
+- 构建脚本：`apps/windows/scripts/build-embedded-web.ps1`；也可在 `apps/windows/internal/webapp` 执行 `go generate ./...`。脚本执行 `npm run build`（`vite base: './'`，适配任意 basePath）后复制产物并清理过期文件。
+- 壳层只保留能力层：WebView2 注入 shim（`__TODO_BASE_PATH__`/`__TODO_HOST_INFO__`/`__TODO_HOST__`）、托盘、热键、提醒、本地队列与同步引擎；业务页面全部来自 `apps/web`。
+- 新增同源 `/api/*` 反代：把 Web UI 的 REST/SSE 请求转发到设置里的服务端地址，避免跨域与放宽 CSP（`connect-src 'self'`）。服务地址未配置时返回 503，上游不可达返回 502。
+- 已知差异：捕获小窗现在直接渲染 `apps/web` 的 CapturePage（完整布局），旧手写紧凑解析预览随整改删除。
+
+## 三、实现说明（非缺口）
+
+- `settings.testConnection` 不写入设置；`setAutostart/setHotkey` 失败以结果对象返回，不抛 RPC 异常。
+- `sync.retry` 只重置本地 failed 行并唤醒同步引擎，不直接发起网络请求。
+- 在线解析覆盖任务/财务/健康，但只有任务会入本地队列；财务/健康仅预览。离线本地解析仍只支持任务，`#项目名` 保留草稿。
+- 提醒去重键为 `(taskId, dueAt, occurrence)`，弹窗成功显示后持久化；启动/休眠恢复时过去 7 天未提醒的活跃任务合并为一条“错过的任务”。
+- 已调用服务端 `/auth/login`、`/capture/parse`、`/modules` 与 `/sync/*`；同步引擎仅在配置了服务地址且存在访问密码时启动，拉取与推送串行执行。
