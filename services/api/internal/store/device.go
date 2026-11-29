@@ -1,0 +1,255 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var (
+	ErrDeviceAlreadyBound   = errors.New("device already bound")
+	ErrDeviceNotBound       = errors.New("device not bound")
+	ErrUnbindAlreadyPending = errors.New("unbind already pending")
+	ErrUnbindNotPending     = errors.New("unbind not pending")
+	ErrLocalDataPending     = errors.New("local data pending")
+)
+
+// Device 对应 openapi.yaml 的 Device；不包含设备密钥摘要。
+type Device struct {
+	ID                string  `json:"id"`
+	DisplayName       string  `json:"displayName"`
+	Platform          string  `json:"platform"`
+	Status            string  `json:"status"`
+	BoundAt           string  `json:"boundAt"`
+	UnbindRequestedAt *string `json:"unbindRequestedAt"`
+}
+
+const deviceColumns = `id, display_name, platform, status, bound_at, unbind_requested_at`
+
+func scanDevice(row rowScanner) (Device, error) {
+	var item Device
+	var requested sql.NullString
+	if err := row.Scan(&item.ID, &item.DisplayName, &item.Platform, &item.Status, &item.BoundAt, &requested); err != nil {
+		return Device{}, err
+	}
+	item.UnbindRequestedAt = nullString(requested)
+	return item, nil
+}
+
+// GetDevice 返回当前占用唯一激活槽的设备（active 或 pending_unbind），无绑定返回 nil。
+func (s *Store) GetDevice(ctx context.Context) (*Device, error) {
+	item, err := scanDevice(s.db.QueryRowContext(ctx,
+		"SELECT "+deviceColumns+" FROM device_binding WHERE active_slot = 1"))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get device: %w", err)
+	}
+	return &item, nil
+}
+
+func (s *Store) GetDeviceByID(ctx context.Context, id string) (Device, error) {
+	item, err := scanDevice(s.db.QueryRowContext(ctx,
+		"SELECT "+deviceColumns+" FROM device_binding WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, ErrNotFound
+	}
+	if err != nil {
+		return Device{}, fmt.Errorf("get device by id: %w", err)
+	}
+	return item, nil
+}
+
+// BindDevice 占用唯一激活槽并将会话关联到新设备；已有激活或待解绑设备时返回 ErrDeviceAlreadyBound。
+func (s *Store) BindDevice(ctx context.Context, sessionID, deviceKeyHash, displayName string, now time.Time) (Device, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Device{}, fmt.Errorf("begin bind device: %w", err)
+	}
+	defer tx.Rollback()
+
+	var existing int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM device_binding WHERE active_slot = 1").Scan(&existing); err != nil {
+		return Device{}, fmt.Errorf("count active device: %w", err)
+	}
+	if existing > 0 {
+		return Device{}, ErrDeviceAlreadyBound
+	}
+
+	id, err := newID()
+	if err != nil {
+		return Device{}, err
+	}
+	timestamp := storeTime(now)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO device_binding (id, device_key_hash, display_name, platform, status, active_slot, bound_at)
+		 VALUES (?, ?, ?, 'windows', 'active', 1, ?)`,
+		id, deviceKeyHash, displayName, timestamp); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return Device{}, ErrDeviceAlreadyBound
+		}
+		return Device{}, fmt.Errorf("insert device: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE session SET device_id = ? WHERE id = ?", id, sessionID); err != nil {
+		return Device{}, fmt.Errorf("bind session to device: %w", err)
+	}
+	item, err := scanDevice(tx.QueryRowContext(ctx,
+		"SELECT "+deviceColumns+" FROM device_binding WHERE id = ?", id))
+	if err != nil {
+		return Device{}, fmt.Errorf("reload device: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Device{}, fmt.Errorf("commit bind device: %w", err)
+	}
+	return item, nil
+}
+
+func (s *Store) RequestUnbind(ctx context.Context, now time.Time) (Device, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Device{}, fmt.Errorf("begin request unbind: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err := activeDeviceTx(ctx, tx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, ErrDeviceNotBound
+	}
+	if err != nil {
+		return Device{}, err
+	}
+	if current.Status == "pending_unbind" {
+		return Device{}, ErrUnbindAlreadyPending
+	}
+	timestamp := storeTime(now)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE device_binding SET status = 'pending_unbind', unbind_requested_at = ? WHERE id = ?`,
+		timestamp, current.ID); err != nil {
+		return Device{}, fmt.Errorf("mark pending unbind: %w", err)
+	}
+	item, err := scanDevice(tx.QueryRowContext(ctx,
+		"SELECT "+deviceColumns+" FROM device_binding WHERE id = ?", current.ID))
+	if err != nil {
+		return Device{}, fmt.Errorf("reload device: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Device{}, fmt.Errorf("commit request unbind: %w", err)
+	}
+	return item, nil
+}
+
+func (s *Store) CancelUnbind(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin cancel unbind: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err := activeDeviceTx(ctx, tx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrUnbindNotPending
+	}
+	if err != nil {
+		return err
+	}
+	if current.Status != "pending_unbind" {
+		return ErrUnbindNotPending
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE device_binding SET status = 'active', unbind_requested_at = NULL WHERE id = ?`,
+		current.ID); err != nil {
+		return fmt.Errorf("cancel unbind: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit cancel unbind: %w", err)
+	}
+	return nil
+}
+
+// ConfirmUnbind 完成解绑：占用槽释放、记录原因 user、吊销该设备全部会话。
+func (s *Store) ConfirmUnbind(ctx context.Context, localQueueEmpty, draftEmpty bool, now time.Time) (int64, error) {
+	if !localQueueEmpty || !draftEmpty {
+		return 0, ErrLocalDataPending
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin confirm unbind: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err := activeDeviceTx(ctx, tx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrUnbindNotPending
+	}
+	if err != nil {
+		return 0, err
+	}
+	if current.Status != "pending_unbind" {
+		return 0, ErrUnbindNotPending
+	}
+	revoked, err := finalizeUnbindTx(ctx, tx, current.ID, "user", now)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit confirm unbind: %w", err)
+	}
+	return revoked, nil
+}
+
+// ForceUnbind 由本机管理员执行：无绑定视为成功（0 吊销）。
+func (s *Store) ForceUnbind(ctx context.Context, now time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin force unbind: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err := activeDeviceTx(ctx, tx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	revoked, err := finalizeUnbindTx(ctx, tx, current.ID, "admin_force", now)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit force unbind: %w", err)
+	}
+	return revoked, nil
+}
+
+func activeDeviceTx(ctx context.Context, tx *sql.Tx) (Device, error) {
+	return scanDevice(tx.QueryRowContext(ctx,
+		"SELECT "+deviceColumns+" FROM device_binding WHERE active_slot = 1"))
+}
+
+func finalizeUnbindTx(ctx context.Context, tx *sql.Tx, deviceID, reason string, now time.Time) (int64, error) {
+	timestamp := storeTime(now)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE device_binding
+		 SET status = 'unbound', active_slot = NULL, unbound_at = ?, release_reason = ?
+		 WHERE id = ?`, timestamp, reason, deviceID); err != nil {
+		return 0, fmt.Errorf("finalize device unbind: %w", err)
+	}
+	result, err := tx.ExecContext(ctx,
+		`UPDATE session SET revoked_at = ?, revoke_reason = 'device_unbind'
+		 WHERE device_id = ? AND revoked_at IS NULL`, timestamp, deviceID)
+	if err != nil {
+		return 0, fmt.Errorf("revoke device sessions: %w", err)
+	}
+	revoked, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count revoked sessions: %w", err)
+	}
+	return revoked, nil
+}
