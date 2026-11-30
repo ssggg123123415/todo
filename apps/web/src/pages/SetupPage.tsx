@@ -67,7 +67,7 @@ export function SetupPage() {
     if (submittingRef.current) return;
 
     const nextErrors: SetupErrors = {};
-    if (password.length < 12 || password.length > 128) {
+    if (password.length < 7 || password.length > 128) {
       nextErrors.password = t('auth.passwordTooShort');
     }
     if (password !== confirmPassword) {
@@ -115,7 +115,7 @@ export function SetupPage() {
             className="input"
             type="password"
             autoComplete="new-password"
-            minLength={12}
+            minLength={7}
             maxLength={128}
             value={password}
             onChange={(event) => {
@@ -145,7 +145,7 @@ export function SetupPage() {
             className="input"
             type="password"
             autoComplete="new-password"
-            minLength={12}
+            minLength={7}
             maxLength={128}
             value={confirmPassword}
             onChange={(event) => {

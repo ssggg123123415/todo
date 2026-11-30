@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: 个人待办与生活管理服务 API
-  version: "1.4"
+  version: "1.5"
   description: |
-    D-3 OpenAPI 3.1 契约，v1.4（2026-11-28 变更单 CR-007），覆盖 PRD v1.4 的 FR-01 至 FR-11。
+    D-3 OpenAPI 3.1 契约，v1.5（2026-11-29 变更单 CR-008），覆盖 PRD v1.4 的 FR-01 至 FR-11。
     冻结后任何改动走变更单，列明影响面与受影响产物，经监工签署后才可实施，版本号 +0.1。
     统一约定：
     - 所有业务接口携带 X-Api-Version，按大版本对齐；不匹配返回 426 VERSION_UNSUPPORTED。
@@ -126,7 +126,7 @@ paths:
               type: object
               required: [password]
               properties:
-                password: {type: string, minLength: 12, maxLength: 128}
+                password: {type: string, minLength: 7, maxLength: 128}
       responses:
         "200":
           description: 登录成功
@@ -2167,8 +2167,8 @@ components:
       type: object
       required: [password, confirmPassword, timezone]
       properties:
-        password: {type: string, minLength: 12, maxLength: 128}
-        confirmPassword: {type: string, minLength: 12, maxLength: 128}
+        password: {type: string, minLength: 7, maxLength: 128}
+        confirmPassword: {type: string, minLength: 7, maxLength: 128}
         timezone: {type: string}
     SessionResponse:
       type: object

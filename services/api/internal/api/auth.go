@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"todo/api/internal/auth"
 	"todo/api/internal/store"
@@ -218,9 +217,8 @@ func bearerToken(header string) (string, bool) {
 }
 
 func validatePasswordLength(password string) *apiError {
-	length := utf8.RuneCountInString(password)
-	if length < 12 || length > 128 {
-		return validationError("password", "password must be 12-128 characters")
+	if err := auth.ValidatePasswordLength(password); err != nil {
+		return validationError("password", err.Error())
 	}
 	return nil
 }

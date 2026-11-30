@@ -12,6 +12,10 @@ export default defineConfig(({ mode }) => {
     base: './',
     plugins: [react()],
     server: {
+      // 显式绑定 IPv4 回环：Windows 下 Node 默认把 localhost 解析为 ::1，
+      // 只监听 [::1] 会导致 http://127.0.0.1:5173 连接被拒（UI 验收现场已复现）。
+      // 浏览器访问 localhost 时会对 ::1 失败后回退到 127.0.0.1，两种写法均可用。
+      host: '127.0.0.1',
       port: 5173,
       proxy: {
         // 真实联调时把 /api 转发到本机任务域服务；mock 模式不经过代理。

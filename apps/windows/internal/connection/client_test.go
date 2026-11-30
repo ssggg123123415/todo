@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -173,8 +174,39 @@ func TestTestConnectionPasswordLength(t *testing.T) {
 		t.Fatal("server should not be called when password length is invalid")
 	}
 
-	if err := ValidatePassword("abcdefghijkl"); err != nil {
-		t.Fatalf("ValidatePassword() valid returned %v", err)
+	cases := []struct {
+		name     string
+		password string
+		wantErr  bool
+	}{
+		{name: "empty", password: "", wantErr: true},
+		{name: "six ascii", password: "abcdef", wantErr: true},
+		{name: "seven ascii", password: "abcdefg"},
+		{name: "128 ascii", password: strings.Repeat("a", 128)},
+		{name: "129 ascii", password: strings.Repeat("a", 129), wantErr: true},
+		{name: "six cjk", password: strings.Repeat("密", 6), wantErr: true},
+		{name: "seven cjk", password: strings.Repeat("密", 7)},
+		{name: "128 cjk", password: strings.Repeat("密", 128)},
+		{name: "129 cjk", password: strings.Repeat("密", 129), wantErr: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := ValidatePassword(testCase.password)
+			if testCase.wantErr {
+				if err == nil || AsError(err).Code != CodeInvalidPassword {
+					t.Fatalf("ValidatePassword() error = %v, want invalid_password", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidatePassword() unexpected error = %v", err)
+			}
+		})
+	}
+
+	// 上界越界同样不应发起网络请求。
+	if _, err := New().Test(context.Background(), server.URL, strings.Repeat("a", 129)); err == nil || AsError(err).Code != CodeInvalidPassword {
+		t.Fatalf("Test() with 129 characters error = %v", err)
 	}
 }
 

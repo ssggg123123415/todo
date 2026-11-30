@@ -39,6 +39,7 @@ function Resolve-ReleaseVersion {
 }
 
 $releaseVersion = Resolve-ReleaseVersion -Requested $Version
+$buildStartedUtc = [DateTime]::UtcNow
 $distDir = Join-Path $windowsDir 'dist'
 $stageDir = Join-Path $distDir "stage-$releaseVersion"
 $zipName = "todo-windows_${releaseVersion}_win-x64.zip"
@@ -93,6 +94,21 @@ $zipSize = (Get-Item $zipPath).Length
 $exeSize = (Get-Item $exePath).Length
 $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
 
+$buildTimeUtc = $buildStartedUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+$buildTimeLocal = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
+$infoPath = Join-Path $distDir 'BUILD-INFO.txt'
+$infoLines = @(
+    "version=$releaseVersion",
+    "built_at_utc=$buildTimeUtc",
+    "built_at_local=$buildTimeLocal",
+    "artifact=$zipName",
+    "zip_bytes=$zipSize",
+    "zip_sha256=$zipHash",
+    "exe_bytes=$exeSize",
+    "exe_sha256=$exeHash"
+)
+[System.IO.File]::WriteAllLines($infoPath, $infoLines, (New-Object System.Text.UTF8Encoding($false)))
+
 # Verify the archive by extracting it and checking contents.
 $verifyDir = Join-Path $env:TEMP ("todo-release-verify-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $verifyDir -Force | Out-Null
@@ -133,6 +149,8 @@ try {
     if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Write-Host "BUILD_TIME_UTC $buildTimeUtc"
+Write-Host "BUILD_TIME_LOCAL $buildTimeLocal"
 Write-Host "ARTIFACT $zipPath"
 Write-Host "VERSION $releaseVersion"
 Write-Host "EXE_BYTES $exeSize"

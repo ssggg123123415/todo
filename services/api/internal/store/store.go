@@ -144,6 +144,48 @@ func (s *Store) RevokeSession(ctx context.Context, id, reason string, now time.T
 	return nil
 }
 
+// ResetPassword 由本机管理员执行：在一个事务内更新密码，并吊销全部会话与 MCP 凭据；
+// 不删除任何业务数据。返回本次被吊销的会话数。
+func (s *Store) ResetPassword(ctx context.Context, passwordHash, passwordAlgo string, now time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin reset password: %w", err)
+	}
+	defer tx.Rollback()
+
+	timestamp := formatTime(now)
+	result, err := tx.ExecContext(ctx,
+		"UPDATE owner SET password_hash = ?, password_algo = ?, updated_at = ? WHERE id = 'owner'",
+		passwordHash, passwordAlgo, timestamp)
+	if err != nil {
+		return 0, fmt.Errorf("update owner password: %w", err)
+	}
+	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
+		return 0, ErrNotFound
+	}
+
+	revoked, err := tx.ExecContext(ctx,
+		"UPDATE session SET revoked_at = ?, revoke_reason = 'password_reset' WHERE revoked_at IS NULL",
+		timestamp)
+	if err != nil {
+		return 0, fmt.Errorf("revoke sessions: %w", err)
+	}
+	count, err := revoked.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count revoked sessions: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE mcp_credential SET revoked_at = ? WHERE revoked_at IS NULL",
+		timestamp); err != nil {
+		return 0, fmt.Errorf("revoke mcp credentials: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit reset password: %w", err)
+	}
+	return count, nil
+}
+
 func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }

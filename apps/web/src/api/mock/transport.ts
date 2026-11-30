@@ -367,8 +367,8 @@ export function createMockTransport(): ApiTransport {
         const confirmPassword =
           typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
         const timezone = typeof body.timezone === 'string' ? body.timezone.trim() : '';
-        if (password.length < 12 || password.length > 128) {
-          throw new ApiError(422, 'VALIDATION_ERROR', '密码长度需在 12–128 位之间', {
+        if (password.length < 7 || password.length > 128) {
+          throw new ApiError(422, 'VALIDATION_ERROR', '密码需为 7–128 位', {
             field: 'password',
           });
         }
@@ -396,8 +396,8 @@ export function createMockTransport(): ApiTransport {
         }
         const body = readBody(request);
         const password = typeof body.password === 'string' ? body.password : '';
-        if (password.length < 12 || password.length > 128) {
-          throw new ApiError(422, 'VALIDATION_ERROR', '密码长度需在 12–128 位之间', {
+        if (password.length < 7 || password.length > 128) {
+          throw new ApiError(422, 'VALIDATION_ERROR', '密码需为 7–128 位', {
             field: 'password',
           });
         }

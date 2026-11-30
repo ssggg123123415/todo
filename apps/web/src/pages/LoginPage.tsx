@@ -16,7 +16,7 @@ export function LoginPage() {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submittingRef.current) return;
-    if (password.length < 12 || password.length > 128) {
+    if (password.length < 7 || password.length > 128) {
       setFieldError(t('auth.passwordTooShort'));
       setServerError(null);
       return;
@@ -56,7 +56,7 @@ export function LoginPage() {
             className="input"
             type="password"
             autoComplete="current-password"
-            minLength={12}
+            minLength={7}
             maxLength={128}
             value={password}
             onChange={(event) => {

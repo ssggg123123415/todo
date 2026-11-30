@@ -182,11 +182,11 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
-// ValidatePassword 按 PRD FR-06 校验密码长度 12–128 位。
+// ValidatePassword 按 PRD FR-06 / CR-008 校验密码长度 7–128 位。
 func ValidatePassword(password string) error {
 	length := utf8.RuneCountInString(password)
-	if length < 12 || length > 128 {
-		return &Error{Code: CodeInvalidPassword, Message: "密码需为 12–128 位"}
+	if length < 7 || length > 128 {
+		return &Error{Code: CodeInvalidPassword, Message: "密码需为 7–128 位"}
 	}
 	return nil
 }

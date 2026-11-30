@@ -1,8 +1,8 @@
 # 服务端契约缺口与实现口径登记
 
-> 登记日期：2026-11-29｜契约版本：v1.4（CR-007 已实施）
+> 登记日期：2026-11-29｜契约版本：v1.5（CR-008 已实施）
 > 约束：契约冻结后不擅自修改 PRD、AC、D-1～D-7 与 OpenAPI；以下问题只登记并按最小偏差实现。
-> 本阶段范围：初始化默认数据、快速捕获、设备绑定与解绑、同步拉取/推送、今日聚合、财务、健康、模块开关、DEF-001 修复、CR-007（任务完成/恢复同步、单例 create、捕获项目消歧）、FR-11 备份恢复导出、FR-10 MCP 凭据与鉴权。
+> 本阶段范围：初始化默认数据、快速捕获、设备绑定与解绑、同步拉取/推送、今日聚合、财务、健康、模块开关、DEF-001 修复、CR-007（任务完成/恢复同步、单例 create、捕获项目消歧）、FR-11 备份恢复导出、FR-10 MCP 凭据与鉴权、CR-008（密码 7–128 与本机重置密码）。
 
 ## 一、已关闭的缺口
 
@@ -40,6 +40,7 @@
 | 设备绑定 | 单唯一激活槽；绑定会话写入 `session.device_id` | 已有 active/pending_unbind 设备时返回 409 `DEVICE_ALREADY_BOUND`，第二台不顶替；`/device` 返回当前占槽设备或 `null`；`/bootstrap`、`/auth/session` 的 `device` 同步 |
 | 设备解绑 | `POST /device/unbind-requests` 202 → `DELETE .../current` 取消 → `POST /device/unbind-confirmations` 完成 | 断言 `localQueueEmpty`/`draftEmpty` 为假时 409 `LOCAL_DATA_PENDING` 且保持待确认；完成时释放激活槽、记录原因 `user`、吊销该设备全部会话（旧令牌立即 401） |
 | 强制解绑 | 本机运维命令 `todo-admin unbind-device --force [--yes]`，不开放 HTTP | 输出 JSON `{ok,action,sessionsRevoked,at}`；无绑定视为成功；非交互缺 `--yes` 退出码 1，未初始化退出码 2，存储错误退出码 3；完成时记录原因 `admin_force` 并吊销该设备会话 |
+| 本机重置密码 | 本机运维命令 `todo-admin reset-password [--password-stdin]`，不开放 HTTP、不接受命令行密码参数 | TTY 读两次新密码（不一致退出码 1 `PASSWORD_MISMATCH`）或从 stdin 读一次；长度与初始化/登录共用 `auth.ValidatePasswordLength`（7–128，超出退出码 1 `VALIDATION_ERROR`）；事务内更新密码并吊销全部会话（`revoke_reason='password_reset'`）与全部未撤销 MCP 凭据，不删除业务数据，失败即回滚；输出 `{ok,action:"reset-password",sessionsRevoked,at}`；未初始化退出码 2，数据库不可用退出码 3 |
 | 同步鉴权 | `/sync/pull`、`/sync/push` 仅设备会话可用 | Web 会话返回 403 `FORBIDDEN`，`details.reason=device_session_required` |
 | 增量拉取 | 按 `changeSeq` 升序、同序号按类型与 id 稳定排序；墓碑 `op=delete` 且 `entity=null`；`nextSeq` 为本页最大序号，无变更时原样返回 | 单例实体：`budget`/`financeConfig`/`healthGoal` 的 `entityId` 为 `owner`，`moduleSetting` 为模块名；配置类无 version，`version` 返回 `null` |
 | 批量推送预校验 | 整批先做结构、字段、模块状态以外的前置校验；任一失败整批 422、0 applied | 前向临时 id 引用（`projectId`/`workspaceId`/`entityId` 指向同批未出现的 `tmp_`）返回 422；create 的 `entityId` 必须等于 `tempId` |

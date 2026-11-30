@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
 
 const (
 	AlgoArgon2id = "argon2id"
+
+	MinPasswordLength = 7
+	MaxPasswordLength = 128
 
 	argonMemory  = 64 * 1024
 	argonTime    = 3
@@ -26,6 +30,15 @@ var (
 	ErrPasswordMismatch = errors.New("password mismatch")
 	ErrInvalidHash      = errors.New("invalid password hash")
 )
+
+// ValidatePasswordLength 是初始化、登录与本机重置共用的长度规则（CR-008：7–128）。
+func ValidatePasswordLength(password string) error {
+	length := utf8.RuneCountInString(password)
+	if length < MinPasswordLength || length > MaxPasswordLength {
+		return fmt.Errorf("password must be %d-%d characters", MinPasswordLength, MaxPasswordLength)
+	}
+	return nil
+}
 
 // HashPassword 生成 PHC 字符串，写入 owner.password_hash。
 func HashPassword(password string) (encoded, algo string, err error) {

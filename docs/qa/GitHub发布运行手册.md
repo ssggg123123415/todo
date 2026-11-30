@@ -14,19 +14,19 @@
 
 | 对象 | 规则 | 示例 |
 |---|---|---|
-| Git tag | 附注标签 `v<MAJOR>.<MINOR>.<PATCH>`；预发布加 `-rc.N`；只打一次，禁止移动或重打 | `v1.0.0`、`v1.0.0-rc.1` |
-| Release 标题 | `v1.0.0 — 2026-11-29` | 与 tag 完全一致 |
-| 产物文件名 | `<组件>_<版本>_<平台>.<扩展名>`，版本不带 `v` | `todo-api_1.0.0_windows_amd64.zip` |
+| Git tag | 附注标签 `v<MAJOR>.<MINOR>.<PATCH>`；预发布加 `-rc.N`；只打一次，禁止移动或重打 | `v1.0.2`、`v1.0.2-rc.1` |
+| Release 标题 | `v1.0.2 — 2026-11-29` | 与 tag 完全一致 |
+| 产物文件名 | `<组件>_<版本>_<平台>.<扩展名>`，版本不带 `v` | `todo-api_1.0.2_windows_amd64.zip` |
 | 校验文件 | `SHA256SUMS`（不带扩展名），覆盖全部上传产物 | 每行 `hash  文件名` |
 
 **必需产物（每次 release 全量上传）**
 
 | 组件 | 文件 | 内容 | 构建方式 |
 |---|---|---|---|
-| 服务端（Windows） | `todo-api_1.0.0_windows_amd64.zip` | `todo-api.exe` + `db/` + `openapi/` + `启动说明.txt` | `go build -trimpath -o todo-api.exe .`（`services/api`） |
-| 服务端（Linux） | `todo-api_1.0.0_linux_amd64.tar.gz` | `todo-api` + `db/` + `openapi/` | `GOOS=linux GOARCH=amd64 go build -trimpath` |
-| Web | `todo-web_1.0.0.zip` | `dist/` 全部静态文件 | `npm ci && npm run build`（`apps/web`） |
-| Windows 客户端 | `todo-windows_1.0.0_win-x64.zip`（首版只发 zip 便携包，不做安装器） | `todo-windows.exe` + `README.txt` + `SHA256SUMS`，三者平铺在 zip 根目录 | 先跑 `build-embedded-web.ps1`，再 `go build -ldflags "-X todo/windows/internal/version.Version=1.0.0"`，最后打包 |
+| 服务端（Windows） | `todo-api_1.0.2_windows_amd64.zip` | `todo-api.exe` + `db/` + `openapi/` + `启动说明.txt` | `go build -trimpath -o todo-api.exe .`（`services/api`） |
+| 服务端（Linux） | `todo-api_1.0.2_linux_amd64.tar.gz` | `todo-api` + `db/` + `openapi/` | `GOOS=linux GOARCH=amd64 go build -trimpath` |
+| Web | `todo-web_1.0.2.zip` | `dist/` 全部静态文件 | `npm ci && npm run build`（`apps/web`） |
+| Windows 客户端 | `todo-windows_1.0.2_win-x64.zip`（首版只发 zip 便携包，不做安装器） | `todo-windows.exe` + `README.txt` + `SHA256SUMS`，三者平铺在 zip 根目录 | 先跑 `build-embedded-web.ps1`，再 `go build -ldflags "-X todo/windows/internal/version.Version=1.0.2"`，最后打包 |
 | 校验 | `SHA256SUMS` | 上述全部 | `Get-FileHash` / `sha256sum` |
 
 **说明与已知缺口**
@@ -34,6 +34,22 @@
 - 服务端二进制当前没有注入版本变量，版本以 tag 与 release 说明为准；不得在二进制内伪造版本。
 - 首版 Windows 交付形态为 **zip 便携包，不做安装器**（已裁定）。G4 中的“安装包”按便携包口径执行，release 说明需写明“解压即用，无安装/卸载程序”。
 - Windows 包内必须平铺 `todo-windows.exe`、`README.txt`、`SHA256SUMS`；`README.txt` 至少写明连接地址、首次初始化、WebView2 依赖与退出方式。
+
+**已交付产物（2026-11-29，1.0.2，实测值）**
+
+| 项 | 值 |
+|---|---|
+| 包路径 | `apps/windows/dist/todo-windows_1.0.2_win-x64.zip` |
+| zip 大小 | 5,025,659 B |
+| zip SHA256 | `c9d9bf30d12ab618c35cd54a486ad801b0db78605106aa2432ad90d72774987a` |
+| exe SHA256 | `089a8f155b1fd2b18b6568d873101b077eaa9af1443831aea2acf00f04b6fa91` |
+| exe 大小 | 11,975,168 B |
+| 构建时间 | 2026-11-29 17:55:21 +08:00（UTC 09:55:16） |
+| 内嵌 Web 产物 | `index-CGc8uekY.js` |
+| 包内清单 | `todo-windows.exe`、`README.txt`、`SHA256SUMS`（平铺） |
+| 旧 1.0.1 及更早 | 产物与哈希一律作废，不得在任何 release 说明、README 或验收记录中引用 |
+
+以上哈希均由实际文件复算：zip 用 `Get-FileHash`，exe 从包内解出后复算，与包内 `BUILD-INFO.txt` 记录一致；内嵌产物 `index-CGc8uekY.js` 已在 exe 内确认存在。
 
 ## 二、Release 说明必写内容
 
@@ -44,6 +60,7 @@
 5. 升级与回滚摘要：升级前必须备份；回滚以升级前备份或升级前数据目录副本为准，**不承诺旧程序读取新版本数据目录**。
 6. 产物清单与 `SHA256SUMS` 链接。
 7. 支持矩阵：Windows 10/11 x64（需 WebView2 Runtime）；Chrome/Edge 最近两个稳定版本；服务端 Windows x64、Linux x86_64。
+8. 已知限制：①登录连续失败 5 次的锁定状态仅存于进程内存，**服务端重启后立即清零**；②首版**会话不设有效期**，在所有者主动退出、本机重置密码或设备解绑前持续有效。两条均按 AC-FR01-05、AC-FR01-06 原文执行，不追加会话有效期与锁定持久化的断言。
 
 ## 三、README 必须写到什么程度
 
@@ -56,7 +73,7 @@ README 需让一台**没有源码、没有 Node/Go** 的机器完成启动与主
 | 下载 | 指向 releases 页面，列出四个产物及用途 |
 | 快速启动（服务端） | 解压后在解压目录执行的完整命令，含 `TODO_LISTEN_ADDR`、`TODO_DB_PATH`、`TODO_MIGRATIONS_DIR`、`TODO_OPENAPI_PATH` 四个变量的含义与示例值；默认值说明 |
 | 快速启动（客户端） | 安装/解压、首次连接填写的地址与密码、托盘出现、如何退出 |
-| 快速启动（Web） | 静态目录如何本地打开（给出一种可行方式），以及 `X-Api-Version: 1` 由前端自动携带，不需要用户手工设置 |
+| 快速启动（Web） | 静态目录如何本地打开（给出一种可行方式），以及 `X-Api-Version: 1` 由前端自动携带，不需要用户手工设置；若 dev server 只监听 IPv6 回环，统一写 `http://localhost:5173`，或注明启动时加 `--host`，不要写死 `127.0.0.1:5173` |
 | 首次使用 | 初始化 → 创建任务 → 在今日看到 → 记录一笔收支 → 设置预算 → 记录健康数据 |
 | 数据位置 | 数据库文件、备份目录默认位置；如何修改备份路径；如何手工复制数据目录 |
 | 备份与恢复 | 页面入口、恢复的覆盖语义、JSON 导出只读不可导入 |

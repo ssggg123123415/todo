@@ -38,6 +38,16 @@ const STATUS_OPTIONS: Array<{ value: TaskStatus; labelKey: MessageKey }> = [
   { value: 'completed', labelKey: 'tasks.status.completed' },
 ];
 
+/** 空态提示按当前视图说明过滤条件，避免把视图过滤误判为数据丢失（PW-03）。 */
+const EMPTY_HINTS: Partial<Record<TaskScope, MessageKey>> = {
+  due: 'tasks.empty.filter.due',
+  today: 'tasks.empty.filter.today',
+  overdue: 'tasks.empty.filter.overdue',
+  inbox: 'tasks.empty.filter.inbox',
+  completed: 'tasks.empty.filter.completed',
+  all: 'tasks.empty.filter.all',
+};
+
 function readScope(value: string | null): TaskScope {
   return value && SCOPES.some((scope) => scope.value === value) ? (value as TaskScope) : 'due';
 }
@@ -343,6 +353,10 @@ export function TasksPage() {
 
   const projects: Project[] = catalogs.data?.projects ?? [];
   const workspaces: Workspace[] = catalogs.data?.workspaces ?? [];
+  const emptyHintKey: MessageKey =
+    status === 'completed' && scope !== 'completed'
+      ? 'tasks.empty.filter.statusCompleted'
+      : (EMPTY_HINTS[scope] ?? 'tasks.emptyHint');
 
   return (
     <div className="page">
@@ -618,7 +632,7 @@ export function TasksPage() {
         {!list.loading && !list.error && list.items.length === 0 ? (
           <EmptyState
             title={t('tasks.empty')}
-            description={t('tasks.emptyHint')}
+            description={t(emptyHintKey)}
             action={
               <button type="button" className="btn btn-primary btn-sm" onClick={startCreate}>
                 {t('tasks.new')}
