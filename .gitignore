@@ -66,3 +66,9 @@ backups/
 .screenshots/
 tmp/
 *.tmp
+
+# ---- 本地验收证据与内部对接（仅本地保留，不入库） ----
+技术负责人对接/
+docs/qa/evidence/
+*.zip
+*.log
