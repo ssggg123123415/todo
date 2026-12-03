@@ -6,6 +6,7 @@ package webhost
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,13 @@ func New(opts Options) (*WebHost, error) {
 		return nil, errors.New("WebView2 初始化失败，请确认已安装 WebView2 Runtime")
 	}
 	chromium.Resize()
+
+	// WebView2 158 下控制器创建后子窗口可能保持隐藏（IsWindowVisible=false）。
+	// 显式置为可见；父窗口是否显示仍由 StartHidden/托盘逻辑控制。
+	if err := chromium.Show(); err != nil {
+		win32.DestroyWindow(host.hwnd)
+		return nil, fmt.Errorf("WebView2 控制器可见性设置失败：%w", err)
+	}
 
 	if settings, err := chromium.GetSettings(); err == nil && settings != nil {
 		_ = settings.PutAreDevToolsEnabled(opts.Debug)

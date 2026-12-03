@@ -298,7 +298,8 @@ func newLogger(dataDir string) (*slog.Logger, *os.File) {
 	if err := os.MkdirAll(logsDir, 0o700); err == nil {
 		file, err := os.OpenFile(filepath.Join(logsDir, "client.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err == nil {
-			return slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, file), options)), file
+			// 文件优先：GUI 进程没有有效 stdout 时，MultiWriter 不会因此丢掉日志。
+			return slog.New(slog.NewTextHandler(io.MultiWriter(file, os.Stdout), options)), file
 		}
 	}
 	return slog.New(slog.NewTextHandler(os.Stdout, options)), nil
@@ -824,13 +825,14 @@ func (a *App) loadDeviceKey() string {
 func (a *App) TestConnection(ctx context.Context, serverURL, password string) (any, error) {
 	if password == "" {
 		stored, err := credentials.Load(a.dataDir)
-		if errors.Is(err, credentials.ErrNotFound) {
-			return nil, &bridge.Error{Code: "invalid_password", Message: "请输入访问密码"}
-		}
-		if err != nil {
+		switch {
+		case err == nil:
+			// 用户留空表示沿用已保存密码（设置页占位文案同义）。
+			password = stored
+		case !errors.Is(err, credentials.ErrNotFound):
 			return nil, &bridge.Error{Code: "credential_error", Message: "读取已保存密码失败", Err: err}
 		}
-		password = stored
+		// 无已保存密码时不要求输入：D-7 §2.7 约束 1 允许只验证连通、版本与初始化状态。
 	}
 
 	result, err := a.conn.Test(ctx, serverURL, password)

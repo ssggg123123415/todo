@@ -39,15 +39,139 @@ export interface SyncState {
   lastSyncedAt: string | null;
 }
 
+/** D-7 §2.7 */
+export interface SettingsSnapshot {
+  serverUrl: string;
+  autostart: boolean;
+  autostartError: string | null;
+  hotkey: string;
+  hotkeyActive: boolean;
+  hotkeyError: string | null;
+  basePath: string;
+  locale: string;
+  timezone: string | null;
+  hasPassword: boolean;
+}
+
+/** D-7 §2.7 连接测试错误码闭集 */
+export type ConnectionErrorCode =
+  | 'invalid_url'
+  | 'insecure_url'
+  | 'unreachable'
+  | 'version_unsupported'
+  | 'server_uninitialized'
+  | 'invalid_password'
+  | 'account_locked'
+  | 'rate_limited'
+  | 'unexpected';
+
+export interface ConnectionTestSuccess {
+  ok: true;
+  serverUrl: string;
+  latencyMs: number;
+  apiCompatible: boolean;
+  state: string;
+  timezone: string | null;
+  serverTime: string;
+  authenticated: boolean;
+}
+
+export interface ConnectionTestFailure {
+  ok: false;
+  code: ConnectionErrorCode;
+  message: string;
+  retryAfterSeconds?: number;
+}
+
+export type ConnectionTestResult = ConnectionTestSuccess | ConnectionTestFailure;
+
+/** CAP-GAP-06：模块开关桥命令（客户端扩展）。 */
+export interface ModuleItemState {
+  module: string;
+  enabled: boolean | null;
+  updatedAt: string | null;
+}
+
+export interface ModuleListResult {
+  available: boolean;
+  reason?: string;
+  message?: string;
+  items: ModuleItemState[];
+}
+
+export interface ModuleSetResult {
+  applied: boolean;
+  blocked?: boolean;
+  reason?: string;
+  message?: string;
+  pendingCount?: number;
+  hasDraft?: boolean;
+  items: ModuleItemState[];
+}
+
+/** D-7 §2.4 capture.parse：ParserOutput 加本地判定字段 */
+export interface CapturePreview {
+  raw: string;
+  module: string | null;
+  fields: unknown;
+  missing: string[];
+  ambiguous: Array<{ field: string; options: Array<{ value: string; label: string }> }>;
+  moduleEnabled: boolean;
+  complete: boolean;
+  source: 'server' | 'local' | string;
+  pendingConfirmation?: boolean;
+  unresolved?: string[];
+  note?: string;
+}
+
+/** D-7 §2.4 capture.commit 的入队操作摘要 */
+export interface CaptureOperation {
+  clientOperationId: string;
+  entityType: string;
+  action: string;
+  entityId: string;
+  tempId: string;
+}
+
+export type CaptureCommitResult =
+  | {
+      queued: true;
+      preview: CapturePreview;
+      pendingCount: number;
+      operation: CaptureOperation;
+    }
+  | {
+      queued: false;
+      draft: true;
+      preview: CapturePreview;
+      pendingCount?: number;
+      error?: string;
+    };
+
 /** D-7 §2.4 */
 export interface HostMethodMap {
   'host.getInfo': HostInfo;
   'sync.getState': SyncState;
-  'sync.retry': { accepted: boolean; reason?: string };
+  'sync.retry': { accepted: true; retried: number } | { accepted: false; reason: string };
   'sync.resolveConflict': { accepted: boolean };
   'sync.getQueue': { items: unknown[]; total: number };
+  'capture.parse': CapturePreview;
+  'capture.commit': CaptureCommitResult;
+  'capture.getDraft': { text: string };
+  'capture.saveDraft': { saved: boolean };
+  'capture.clearDraft': { cleared: boolean };
+  'capture.close': { closed: boolean };
+  'capture.openMain': { opened: boolean };
   'notice.consume': { consumed: boolean };
   'deeplink.open': { routed: boolean };
+  'app.ready': { ready: boolean };
+  'settings.get': SettingsSnapshot;
+  'settings.saveConnection': { saved: boolean };
+  'settings.testConnection': ConnectionTestResult;
+  'settings.setAutostart': { enabled: boolean; error?: string };
+  'settings.setHotkey': { hotkey: string; active: boolean; error?: string };
+  'modules.list': ModuleListResult;
+  'modules.setEnabled': ModuleSetResult;
 }
 
 export type HostMethod = keyof HostMethodMap;
@@ -196,7 +320,15 @@ function createInjectedTransport(host: InjectedHost): HostTransport {
       handler: (payload: HostEventMap[E]) => void,
     ): () => void {
       if (host.subscribe) {
-        return host.subscribe(event, handler as EventHandler);
+        // 注入桥回推的是 {type:'event', event, payload} 信封，需解包后再交给订阅方。
+        return host.subscribe(event, (payload: unknown) => {
+          const envelope = payload as { type?: unknown; payload?: unknown } | null;
+          const value =
+            envelope && typeof envelope === 'object' && envelope.type === 'event'
+              ? envelope.payload
+              : payload;
+          handler(value as HostEventMap[E]);
+        });
       }
       let handlers = listeners.get(event);
       if (!handlers) {
@@ -238,13 +370,23 @@ function createBrowserTransport(): HostTransport {
     listeners.get(event)?.forEach((handler) => handler(payload));
   };
 
+  const capturePreview = (text: string): CapturePreview => ({
+    raw: text,
+    module: text.trim() ? 'tasks' : null,
+    fields: {},
+    missing: [],
+    ambiguous: [],
+    moduleEnabled: true,
+    complete: text.trim() !== '',
+    source: 'local',
+  });
+
   return {
     kind: 'browser',
     async call<M extends HostMethod>(
       method: M,
       params?: Record<string, unknown>,
     ): Promise<HostMethodMap[M]> {
-      void params;
       switch (method) {
         case 'host.getInfo':
           return hostInfo as HostMethodMap[M];
@@ -261,7 +403,7 @@ function createBrowserTransport(): HostTransport {
             lastSyncedAt: new Date().toISOString(),
           };
           emit('sync.stateChanged', syncState);
-          return { accepted: true } as HostMethodMap[M];
+          return { accepted: true, retried: 0 } as HostMethodMap[M];
         }
         case 'sync.resolveConflict':
           syncState = {
@@ -278,7 +420,57 @@ function createBrowserTransport(): HostTransport {
           return { consumed: true } as HostMethodMap[M];
         case 'deeplink.open':
           return { routed: false } as HostMethodMap[M];
+        case 'app.ready':
+          return { ready: true } as HostMethodMap[M];
+        case 'settings.setAutostart':
+          return { enabled: params?.enabled === true } as HostMethodMap[M];
+        case 'settings.setHotkey': {
+          const hotkey = typeof params?.hotkey === 'string' ? params.hotkey.trim() : '';
+          return { hotkey, active: hotkey !== '' } as HostMethodMap[M];
+        }
+        case 'capture.parse': {
+          const text = typeof params?.text === 'string' ? params.text : '';
+          return capturePreview(text) as HostMethodMap[M];
+        }
+        case 'capture.commit': {
+          const text = typeof params?.text === 'string' ? params.text : '';
+          const preview = capturePreview(text);
+          if (!preview.complete) {
+            return {
+              queued: false,
+              draft: true,
+              preview,
+              pendingCount: 0,
+            } as HostMethodMap[M];
+          }
+          const operationId = `mock-${Date.now().toString(36)}`;
+          return {
+            queued: true,
+            preview,
+            pendingCount: 0,
+            operation: {
+              clientOperationId: operationId,
+              entityType: 'task',
+              action: 'create',
+              entityId: `tmp_${operationId}`,
+              tempId: `tmp_${operationId}`,
+            },
+          } as HostMethodMap[M];
+        }
+        case 'capture.getDraft':
+          return { text: '' } as HostMethodMap[M];
+        case 'capture.saveDraft':
+          return { saved: true } as HostMethodMap[M];
+        case 'capture.clearDraft':
+          return { cleared: true } as HostMethodMap[M];
+        case 'capture.close':
+          return { closed: true } as HostMethodMap[M];
+        case 'capture.openMain':
+          return { opened: false } as HostMethodMap[M];
       }
+      // settings.get / saveConnection / testConnection 只在桌面壳层可用；
+      // 浏览器模式由页面按 transport.kind 隐藏入口。
+      throw new Error(`浏览器模式不支持宿主命令：${method}`);
     },
     subscribe<E extends HostEventName>(
       event: E,
@@ -299,8 +491,12 @@ function createBrowserTransport(): HostTransport {
 }
 
 export function createHostTransport(): HostTransport {
+  const injected = window.__TODO_HOST__;
+  // D-7 §2.1：壳层经 __TODO_HOST_DISPATCH__ 回推响应，只有注入桥的 request
+  // 持有对应的 pending 表；此时必须走注入桥，否则所有调用都会超时。
+  if (injected && typeof injected.call === 'function') return createInjectedTransport(injected);
   const webview = window.chrome?.webview;
   if (webview) return createWebView2Transport(webview);
-  if (window.__TODO_HOST__) return createInjectedTransport(window.__TODO_HOST__);
+  if (injected) return createInjectedTransport(injected);
   return createBrowserTransport();
 }
