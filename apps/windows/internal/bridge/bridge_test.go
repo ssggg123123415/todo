@@ -107,7 +107,7 @@ func (f *fakeBackend) Modules(context.Context) (any, error) {
 	return map[string]any{"available": true, "items": []any{}}, nil
 }
 
-func (f *fakeBackend) SetModuleEnabled(_ context.Context, module string, enabled bool) (any, error) {
+func (f *fakeBackend) SetModuleEnabled(_ context.Context, module string, enabled bool, _ ...bool) (any, error) {
 	f.moduleCalls = append(f.moduleCalls, module+":"+map[bool]string{true: "on", false: "off"}[enabled])
 	return map[string]any{"applied": true, "items": []any{}}, nil
 }

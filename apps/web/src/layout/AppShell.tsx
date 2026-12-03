@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { NavIcon } from '../components/Icon';
 import { SyncBadge } from '../components/SyncBadge';
 import { useHost } from '../host/HostProvider';
@@ -19,8 +19,41 @@ const NAV_ITEMS: Array<{ name: RouteName; labelKey: MessageKey }> = [
 
 export function AppShell({ children }: { children: ReactNode }) {
   const { route } = useRouter();
-  const { readOnly } = useHost();
+  const { readOnly, hostKind, callHost } = useHost();
+  const [moduleStates, setModuleStates] = useState<Record<string, boolean | null> | null>(null);
   const current = NAV_ITEMS.find((item) => item.name === route.name);
+
+  // AC-FR09-02：桌面壳层按模块开关过滤导航；浏览器模式没有本地模块状态，保持现状。
+  useEffect(() => {
+    if (hostKind === 'browser') {
+      setModuleStates(null);
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      callHost('modules.list')
+        .then((result) => {
+          if (cancelled) return;
+          const next: Record<string, boolean | null> = {};
+          for (const item of result.items) {
+            next[item.module] = item.enabled;
+          }
+          setModuleStates(next);
+        })
+        .catch(() => {
+          // 模块状态不可用时保持全部入口可见，避免误隐藏。
+        });
+    };
+    load();
+    const handler = () => load();
+    window.addEventListener('todo:modules-changed', handler);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('todo:modules-changed', handler);
+    };
+  }, [hostKind, callHost]);
+
+  const visibleItems = NAV_ITEMS.filter((item) => moduleStates?.[item.name] !== false);
 
   return (
     <div className="app-shell">
@@ -36,7 +69,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
 
         <nav className="nav" aria-label={t('nav.label')}>
-          {NAV_ITEMS.map((item) => (
+          {visibleItems.map((item) => (
             <Link
               key={item.name}
               to={`/${item.name}`}

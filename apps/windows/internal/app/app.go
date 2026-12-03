@@ -75,6 +75,10 @@ type App struct {
 	modulesMu    sync.Mutex
 	modulesCache map[string]connection.ModuleSetting
 
+	readonlyMu      sync.Mutex
+	readonlyEmitted bool
+	readonlyReason  string
+
 	readyMu        sync.Mutex
 	ready          bool
 	pendingLinks   []pendingLink
@@ -138,6 +142,7 @@ func Run() error {
 	}
 
 	app.applyAutostartOnStartup()
+	app.loadModulesFromDB()
 
 	// 同步引擎是唯一维护 offline 与六态连通性的组件；连接测试不再推断离线。
 	app.engine = syncengine.New(syncengine.Options{
@@ -150,7 +155,10 @@ func Run() error {
 		TokenStore: deviceTokenStore{dir: dataDir},
 		Logger:     logger,
 		Location:   app.captureLocation(),
-		OnChange:   func(syncengine.Status) { app.refreshSyncStatus() },
+		OnChange: func(syncengine.Status) {
+			app.loadModulesFromDB()
+			app.refreshSyncStatus()
+		},
 	})
 
 	if installed, versionErr := webviewloader.GetInstalledVersion(); versionErr != nil {
@@ -552,6 +560,23 @@ func (a *App) AppReady() {
 		})
 	}
 	a.refreshSyncStatus()
+	a.forceEmitReadOnly()
+}
+
+// forceEmitReadOnly 在首屏就绪后补发一次当前只读状态，避免页面错过同步引擎早期的切换事件。
+func (a *App) forceEmitReadOnly() {
+	if a.host == nil {
+		return
+	}
+	isReadOnly, reason := a.readOnlyState()
+	a.host.Emit("host.readOnlyChanged", map[string]any{
+		"isReadOnly": isReadOnly,
+		"reason":     reason,
+	})
+	a.readonlyMu.Lock()
+	a.readonlyEmitted = isReadOnly
+	a.readonlyReason = reason
+	a.readonlyMu.Unlock()
 }
 
 /* ---------- bridge.Backend ---------- */
@@ -562,6 +587,7 @@ func (a *App) HostInfo() map[string]any {
 
 func (a *App) hostInfo() map[string]any {
 	settings := a.settings.Snapshot()
+	isReadOnly, _ := a.readOnlyState()
 	return map[string]any{
 		"hostVersion":   version.Version,
 		"apiVersion":    version.APIMajorVersion,
@@ -570,7 +596,31 @@ func (a *App) hostInfo() map[string]any {
 		"locale":        settings.Locale,
 		"timezone":      settings.Timezone,
 		"basePath":      settings.BasePath,
-		"isReadOnly":    false,
+		"isReadOnly":    isReadOnly,
+	}
+}
+
+// readOnlyState 返回当前只读状态与原因；离线时设置页据此置灰模块开关。
+func (a *App) readOnlyState() (bool, string) {
+	if a.isOffline() {
+		return true, "offline"
+	}
+	return false, ""
+}
+
+// syncReadOnlyState 在同步状态变化时向 Web 推送 host.readOnlyChanged。
+func (a *App) syncReadOnlyState() {
+	isReadOnly, reason := a.readOnlyState()
+	a.readonlyMu.Lock()
+	changed := a.readonlyEmitted != isReadOnly || a.readonlyReason != reason
+	a.readonlyEmitted = isReadOnly
+	a.readonlyReason = reason
+	a.readonlyMu.Unlock()
+	if changed && a.host != nil {
+		a.host.Emit("host.readOnlyChanged", map[string]any{
+			"isReadOnly": isReadOnly,
+			"reason":     reason,
+		})
 	}
 }
 
@@ -852,6 +902,9 @@ var moduleOrder = []string{"tasks", "finance", "health"}
 func (a *App) Modules(ctx context.Context) (any, error) {
 	items := a.moduleItems()
 	serverURL, password, reason := a.moduleCredentials()
+	if reason == "" && a.isOffline() {
+		reason = "offline"
+	}
 	if reason != "" {
 		return map[string]any{
 			"available": false,
@@ -876,7 +929,8 @@ func (a *App) Modules(ctx context.Context) (any, error) {
 }
 
 // SetModuleEnabled 提交模块开关。停用前检查本地队列与草稿；失败以服务端响应为准，不做本地乐观更新。
-func (a *App) SetModuleEnabled(ctx context.Context, module string, enabled bool) (any, error) {
+// force=true 表示用户已明确放弃本地未同步内容，跳过队列/草稿阻断（AC-FR09-05）。
+func (a *App) SetModuleEnabled(ctx context.Context, module string, enabled bool, force ...bool) (any, error) {
 	module = strings.TrimSpace(module)
 	switch module {
 	case "tasks", "finance", "health":
@@ -884,7 +938,8 @@ func (a *App) SetModuleEnabled(ctx context.Context, module string, enabled bool)
 		return nil, &bridge.Error{Code: "invalid_params", Message: "模块标识不合法"}
 	}
 
-	if !enabled {
+	forced := len(force) > 0 && force[0]
+	if !enabled && !forced {
 		stats, err := a.db.QueueStats(ctx)
 		if err != nil {
 			return nil, err
@@ -978,12 +1033,45 @@ func (a *App) storeModules(settings []connection.ModuleSetting) {
 	if a.modulesCache == nil {
 		a.modulesCache = make(map[string]connection.ModuleSetting, len(settings))
 	}
+	ctx := context.Background()
 	for _, setting := range settings {
 		if setting.Module == "" {
 			continue
 		}
 		a.modulesCache[setting.Module] = setting
+		updatedAt := time.Now().UTC()
+		if parsed, err := time.Parse(time.RFC3339Nano, setting.UpdatedAt); err == nil {
+			updatedAt = parsed.UTC()
+		}
+		if a.db != nil {
+			if err := a.db.UpsertLocalModule(ctx, setting.Module, setting.Enabled, updatedAt); err != nil {
+				a.logger.Warn("persist local module failed", "module", setting.Module, "err", err)
+			}
+		}
 	}
+}
+
+// loadModulesFromDB 在启动时用本地投影恢复最近一次同步的模块开关（AC-FR09-04）。
+func (a *App) loadModulesFromDB() {
+	if a.db == nil {
+		return
+	}
+	items, err := a.db.ListLocalModules(context.Background())
+	if err != nil {
+		a.logger.Warn("load local modules failed", "err", err)
+		return
+	}
+	a.modulesMu.Lock()
+	defer a.modulesMu.Unlock()
+	next := make(map[string]connection.ModuleSetting, len(items))
+	for _, item := range items {
+		next[item.Module] = connection.ModuleSetting{
+			Module:    item.Module,
+			Enabled:   item.Enabled,
+			UpdatedAt: item.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		}
+	}
+	a.modulesCache = next
 }
 
 func moduleReasonText(reason string) string {
@@ -1883,6 +1971,8 @@ func (a *App) getAutostartError() string {
 /* ---------- 托盘状态 ---------- */
 
 func (a *App) refreshSyncStatus() {
+	// 只读状态与托盘无关：Web 端即使没有托盘也要收到离线只读通知。
+	a.syncReadOnlyState()
 	if a.shell == nil {
 		return
 	}

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import type { ModuleName } from '../api/types';
 import { t } from '../i18n/messages';
+import { Link } from '../router/RouterProvider';
 import { errorMessage } from '../utils/errorText';
 import { moduleLabel } from '../utils/labels';
 
@@ -65,6 +66,9 @@ export function ModuleDisabledState({ module }: { module: ModuleName }) {
         {moduleLabel(module)}
         {t('common.moduleDisabled')}
       </p>
+      <Link className="btn btn-ghost btn-sm" to="/today">
+        {t('state.backToToday')}
+      </Link>
     </div>
   );
 }

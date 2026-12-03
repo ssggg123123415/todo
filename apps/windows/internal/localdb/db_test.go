@@ -298,6 +298,36 @@ func TestRetryFailedResetsRows(t *testing.T) {
 	}
 }
 
+// TestRetryFailedResetsModuleDisabled 覆盖 AC-FR09-07：停用导致失败的队列项可在重新启用后重试。
+func TestRetryFailedResetsModuleDisabled(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	id, err := db.Enqueue(ctx, Operation{
+		BatchID: "b", ClientOperationID: "module-disabled", EntityType: "task", Action: "create",
+		EntityID: "tmp_1", TempID: "tmp_1", Origin: "windows_capture",
+		Payload: json.RawMessage(`{"title":"x"}`),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+	if err := db.SetOperationState(ctx, id, StateFailed, "MODULE_DISABLED", "模块已停用", nil); err != nil {
+		t.Fatalf("SetOperationState() error = %v", err)
+	}
+
+	retried, err := db.RetryFailed(ctx)
+	if err != nil || retried != 1 {
+		t.Fatalf("RetryFailed() = %d, err=%v", retried, err)
+	}
+	items, _, err := db.ListQueue(ctx, 10, 0)
+	if err != nil {
+		t.Fatalf("ListQueue() error = %v", err)
+	}
+	if items[0].State != StatePending || items[0].ErrorCode != "" {
+		t.Fatalf("MODULE_DISABLED row not reset: %+v", items[0])
+	}
+}
+
 func TestMigrateSyncingStateToSubmitting(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "local.db")
 	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
@@ -406,5 +436,36 @@ CREATE TABLE local_idempotency (
 		Scope: "s", ClientRequestID: "r", ResponseStatus: 200, ResultJSON: `{"ok":true}`,
 	}); err != nil {
 		t.Fatalf("PutIdempotency() after migration error = %v", err)
+	}
+}
+
+func TestApplyPullChangeModuleSetting(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	if err := db.ApplyPullChange(ctx, PullChange{
+		EntityType: "moduleSetting",
+		EntityID:   "tasks",
+		Op:         "upsert",
+		Entity:     json.RawMessage(`{"module":"tasks","enabled":false,"updatedAt":"2026-12-01T00:00:00Z"}`),
+	}, time.UTC); err != nil {
+		t.Fatalf("ApplyPullChange(upsert) error = %v", err)
+	}
+	enabled, known, err := db.ModuleEnabled(ctx, "tasks")
+	if err != nil || !known || enabled {
+		t.Fatalf("ModuleEnabled() = %v, %v, %v; want false, true, nil", enabled, known, err)
+	}
+
+	// enabled=null 表示服务端没有可用状态，清除本地行。
+	if err := db.ApplyPullChange(ctx, PullChange{
+		EntityType: "moduleSetting",
+		EntityID:   "tasks",
+		Op:         "upsert",
+		Entity:     json.RawMessage(`{"module":"tasks","enabled":null}`),
+	}, time.UTC); err != nil {
+		t.Fatalf("ApplyPullChange(null) error = %v", err)
+	}
+	if _, known, err := db.ModuleEnabled(ctx, "tasks"); err != nil || known {
+		t.Fatalf("ModuleEnabled() after null = known:%v err:%v; want known=false", known, err)
 	}
 }

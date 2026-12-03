@@ -200,3 +200,39 @@ func TestCompletedOrDeletedTasksDoNotNotify(t *testing.T) {
 		t.Fatalf("deleted task should not notify: %+v", notifier.calls)
 	}
 }
+
+func TestTasksModuleDisabledSkipsAndDoesNotBackfill(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	if err := db.UpsertReminderTask(ctx, localdb.ReminderTask{
+		TaskID: "task-1", Title: "停用期间到期", DueAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertReminderTask() error = %v", err)
+	}
+	if err := db.UpsertLocalModule(ctx, "tasks", false, now); err != nil {
+		t.Fatalf("UpsertLocalModule() error = %v", err)
+	}
+
+	clock := now
+	notifier := &fakeNotifier{available: true}
+	engine := newEngine(db, notifier, &clock)
+	if err := engine.Check(ctx, true); err != nil {
+		t.Fatalf("disabled Check() error = %v", err)
+	}
+	if len(notifier.calls) != 0 {
+		t.Fatalf("disabled module should not notify: %+v", notifier.calls)
+	}
+
+	// 重新启用后不补弹停用期间已到期的项。
+	if err := db.UpsertLocalModule(ctx, "tasks", true, now.Add(time.Minute)); err != nil {
+		t.Fatalf("UpsertLocalModule(enabled) error = %v", err)
+	}
+	clock = now.Add(2 * time.Minute)
+	if err := newEngine(db, notifier, &clock).Check(ctx, true); err != nil {
+		t.Fatalf("re-enabled Check() error = %v", err)
+	}
+	if len(notifier.calls) != 0 {
+		t.Fatalf("re-enabled module should not backfill: %+v", notifier.calls)
+	}
+}
