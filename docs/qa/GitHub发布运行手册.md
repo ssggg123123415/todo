@@ -23,17 +23,18 @@
 
 | 组件 | 文件 | 内容 | 构建方式 |
 |---|---|---|---|
-| 服务端（Windows） | `todo-api_1.0.2_windows_amd64.zip` | `todo-api.exe` + `db/` + `openapi/` + `启动说明.txt` | `go build -trimpath -o todo-api.exe .`（`services/api`） |
-| 服务端（Linux） | `todo-api_1.0.2_linux_amd64.tar.gz` | `todo-api` + `db/` + `openapi/` | `GOOS=linux GOARCH=amd64 go build -trimpath` |
-| Web | `todo-web_1.0.2.zip` | `dist/` 全部静态文件 | `npm ci && npm run build`（`apps/web`） |
-| Windows 客户端 | `todo-windows_1.0.2_win-x64.zip`（首版只发 zip 便携包，不做安装器） | `todo-windows.exe` + `README.txt` + `SHA256SUMS`，三者平铺在 zip 根目录 | 先跑 `build-embedded-web.ps1`，再 `go build -ldflags "-X todo/windows/internal/version.Version=1.0.2"`，最后打包 |
+| 服务端（Windows） | `todo-api_1.0.2_windows_amd64.zip` | `todo-api.exe` + `db/` + `openapi/` + `启动说明.txt`（模板：`docs/qa/templates/启动说明.txt`） | `go build -trimpath -ldflags "-X main.Version=<版本>" -o todo-api.exe .`（`services/api`） |
+| 服务端（Linux） | `todo-api_1.0.2_linux_amd64.tar.gz` | `todo-api` + `db/` + `openapi/` | `GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.Version=<版本>"` |
+| Web | `todo-web_1.0.2.zip` | `index.html` + `assets/`（平铺在 zip 根，不含 `dist/` 层） | `npm ci && npm run build`（`apps/web`） |
+| Windows 客户端 | `todo-windows_1.0.2_win-x64.zip`（首版只发 zip 便携包，不做安装器） | `todo-windows.exe` + `README.txt` + `SHA256SUMS`，三者平铺在 zip 根目录 | 先跑 `build-embedded-web.ps1`，再 `go build -trimpath -ldflags "-H windowsgui -s -w -X todo/windows/internal/version.Version=<版本>"`，最后打包 |
 | 校验 | `SHA256SUMS` | 上述全部 | `Get-FileHash` / `sha256sum` |
 
 **说明与已知缺口**
 
-- 服务端二进制当前没有注入版本变量，版本以 tag 与 release 说明为准；不得在二进制内伪造版本。
+- 服务端二进制通过构建参数 `-X main.Version=<版本>` 注入版本，与客户端同号；启动日志与 `GET /api/healthz` 均回显该版本，排障时以 `healthz` 回显为准。
 - 首版 Windows 交付形态为 **zip 便携包，不做安装器**（已裁定）。G4 中的“安装包”按便携包口径执行，release 说明需写明“解压即用，无安装/卸载程序”。
 - Windows 包内必须平铺 `todo-windows.exe`、`README.txt`、`SHA256SUMS`；`README.txt` 至少写明连接地址、首次初始化、WebView2 依赖与退出方式。
+- Web zip 采用**平铺布局**：`index.html` 与 `assets/` 直接位于 zip 根，不含构建目录 `dist/` 这一层；与客户端内嵌结构一致，解压即部署。
 
 **已交付产物（2026-11-29，1.0.2，实测值）**
 
@@ -58,7 +59,7 @@
 3. 兼容性：三端同版本；API 大版本号；客户端与服务端大版本不一致时的行为（拒绝在线连接、允许离线查看缓存）。
 4. 数据安全边界：**本机回环使用 HTTP，不做 HTTPS**；非本机访问不在本版支持范围。
 5. 升级与回滚摘要：升级前必须备份；回滚以升级前备份或升级前数据目录副本为准，**不承诺旧程序读取新版本数据目录**。
-6. 产物清单与 `SHA256SUMS` 链接。
+6. 产物清单与 `SHA256SUMS` 链接；Web zip 为平铺布局（`index.html` 与 `assets/` 在 zip 根，无 `dist/` 层）。
 7. 支持矩阵：Windows 10/11 x64（需 WebView2 Runtime）；Chrome/Edge 最近两个稳定版本；服务端 Windows x64、Linux x86_64。
 8. 已知限制：①登录连续失败 5 次的锁定状态仅存于进程内存，**服务端重启后立即清零**；②首版**会话不设有效期**，在所有者主动退出、本机重置密码或设备解绑前持续有效。两条均按 AC-FR01-05、AC-FR01-06 原文执行，不追加会话有效期与锁定持久化的断言。
 
@@ -90,8 +91,8 @@ README 需让一台**没有源码、没有 Node/Go** 的机器完成启动与主
 |---|---|---|
 | 1 | 从 releases 下载四个产物与 `SHA256SUMS` | 全部可下载；校验和逐项一致 |
 | 2 | 解压服务端到新目录（如 `D:\todo-api`） | 目录含可执行文件、`db/`、`openapi/` |
-| 3 | 在该目录按 README 命令启动，端口用 8081 | 控制台输出 `database ready` 与 `listening`，无报错 |
-| 4 | 浏览器访问 `http://127.0.0.1:8081/api/healthz` | 200 |
+| 3 | 在该目录按 README 命令启动，端口用程序默认 8080（若与常驻实例冲突，改用隔离端口 18091） | 控制台输出 `database ready` 与 `listening`，无报错 |
+| 4 | 浏览器访问 `http://127.0.0.1:8080/api/healthz` | 200 |
 | 5 | 解压并启动 Windows 客户端，填写地址与密码 | 连接成功，托盘出现 |
 | 6 | 初始化，创建一条任务 | 今日页出现该任务；刷新后仍在 |
 | 7 | 记录一笔支出并设置预算 | 余额与预算剩余按规则变化 |
