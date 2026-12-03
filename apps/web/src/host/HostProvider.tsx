@@ -16,6 +16,8 @@ import {
   createHostTransport,
   SUPPORTED_BRIDGE_VERSION,
   type HostInfo,
+  type HostMethod,
+  type HostMethodMap,
   type HostTransport,
   type SyncState,
 } from './bridge';
@@ -33,10 +35,15 @@ interface HostContextValue {
   hostKind: HostTransport['kind'];
   syncState: SyncState | null;
   readOnly: boolean;
+  readOnlyReason: string;
   notices: UiNotice[];
   showNotice: (messageKey: MessageKey, kind?: NoticeKind) => void;
   dismissNotice: (id: number) => void;
   retrySync: () => Promise<void>;
+  callHost: <M extends HostMethod>(
+    method: M,
+    params?: Record<string, unknown>,
+  ) => Promise<HostMethodMap[M]>;
 }
 
 const HostContext = createContext<HostContextValue | null>(null);
@@ -57,6 +64,7 @@ export function HostProvider({ children }: { children: ReactNode }) {
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [syncState, setSyncState] = useState<SyncState | null>(null);
   const [readOnly, setReadOnly] = useState(false);
+  const [readOnlyReason, setReadOnlyReason] = useState('');
   const [notices, setNotices] = useState<UiNotice[]>([]);
   const noticeSequence = useRef(0);
   const timers = useRef<number[]>([]);
@@ -97,6 +105,7 @@ export function HostProvider({ children }: { children: ReactNode }) {
         if (info.bridgeVersion !== SUPPORTED_BRIDGE_VERSION) {
           // D7-9：桥版本不匹配降级只读，不白屏。
           setReadOnly(true);
+          setReadOnlyReason('version_unsupported');
           showNotice('notice.bridge_version_mismatch', 'warning');
         } else if (info.isReadOnly) {
           setReadOnly(true);
@@ -121,7 +130,10 @@ export function HostProvider({ children }: { children: ReactNode }) {
       transport.subscribe('sync.stateChanged', (state) => setSyncState(state)),
       transport.subscribe('host.readOnlyChanged', (payload) => {
         setReadOnly(payload.isReadOnly);
-        if (payload.isReadOnly) showNotice('notice.version_unsupported', 'warning');
+        setReadOnlyReason(payload.reason ?? '');
+        if (payload.isReadOnly && payload.reason !== 'offline') {
+          showNotice('notice.version_unsupported', 'warning');
+        }
       }),
       transport.subscribe('notice.show', (payload) => {
         const key = isMessageKey(payload.messageKey) ? payload.messageKey : 'error.UNKNOWN_ERROR';
@@ -158,6 +170,7 @@ export function HostProvider({ children }: { children: ReactNode }) {
       apiEvents.subscribe((event) => {
         if (event.type === 'readonly') {
           setReadOnly(true);
+          setReadOnlyReason('version_unsupported');
           showNotice('notice.version_unsupported', 'warning');
         }
         if (event.type === 'restore-in-progress') {
@@ -182,12 +195,25 @@ export function HostProvider({ children }: { children: ReactNode }) {
       hostKind: transport.kind,
       syncState,
       readOnly,
+      readOnlyReason,
       notices,
       showNotice,
       dismissNotice,
       retrySync,
+      callHost: transport.call,
     }),
-    [hostInfo, transport.kind, syncState, readOnly, notices, showNotice, dismissNotice, retrySync],
+    [
+      hostInfo,
+      transport,
+      transport.kind,
+      syncState,
+      readOnly,
+      readOnlyReason,
+      notices,
+      showNotice,
+      dismissNotice,
+      retrySync,
+    ],
   );
 
   return <HostContext.Provider value={value}>{children}</HostContext.Provider>;

@@ -5,6 +5,7 @@ import { consumeReturnTo, rememberReturnTo } from './auth/returnTo';
 import { NoticeHost } from './components/NoticeHost';
 import { ReadOnlyBanner } from './components/ReadOnlyBanner';
 import { LoadingState } from './components/states';
+import { useHost } from './host/HostProvider';
 import { AppShell } from './layout/AppShell';
 import { BackupPage } from './pages/BackupPage';
 import { CapturePage } from './pages/CapturePage';
@@ -68,6 +69,7 @@ function AuthStatusCard({
 
 export function App() {
   const { route, navigate } = useRouter();
+  const { hostKind } = useHost();
   const auth = useAuth();
   const queryString = route.query.toString();
   const fullPath = queryString ? `${route.path}?${queryString}` : route.path;
@@ -133,17 +135,24 @@ export function App() {
       );
       break;
     case 'error':
-      content = (
-        <AuthStatusCard
-          title={t('auth.errorTitle')}
-          description={errorMessage(auth.error)}
-          action={
-            <button type="button" className="btn btn-primary" onClick={() => void auth.refresh()}>
-              {t('common.retry')}
-            </button>
-          }
-        />
-      );
+      // 桌面壳层首启无服务地址时仍要能进入设置页配置连接（WIN-CONN-01 C6）。
+      content =
+        hostKind !== 'browser' && route.name === 'settings' ? (
+          <AppShell>
+            <ReadOnlyBanner />
+            <SettingsPage />
+          </AppShell>
+        ) : (
+          <AuthStatusCard
+            title={t('auth.errorTitle')}
+            description={errorMessage(auth.error)}
+            action={
+              <button type="button" className="btn btn-primary" onClick={() => void auth.refresh()}>
+                {t('common.retry')}
+              </button>
+            }
+          />
+        );
       break;
     case 'verified': {
       const mainName = isPageRouteName(route.name) ? route.name : null;
