@@ -82,6 +82,10 @@ func Open(path string) (*DB, error) {
 		_ = database.Close()
 		return nil, fmt.Errorf("迁移本地任务列失败：%w", err)
 	}
+	if err := migrateReminderFiredKinds(database); err != nil {
+		_ = database.Close()
+		return nil, fmt.Errorf("迁移提醒去重类型失败：%w", err)
+	}
 
 	return &DB{sql: database}, nil
 }
@@ -197,6 +201,42 @@ func migrateLocalTasksColumns(database *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// migrateReminderFiredKinds 为旧库补上 skipped 去重类型（AC-FR09-16 停用期间不补弹）。
+func migrateReminderFiredKinds(database *sql.DB) error {
+	var definition string
+	err := database.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='reminder_fired'`).Scan(&definition)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.Contains(definition, "'skipped'") {
+		return nil
+	}
+
+	const legacyTable = "reminder_fired_legacy"
+	if _, err := database.Exec("DROP TABLE IF EXISTS " + legacyTable); err != nil {
+		return err
+	}
+	if _, err := database.Exec("ALTER TABLE reminder_fired RENAME TO " + legacyTable); err != nil {
+		return err
+	}
+	if _, err := database.Exec(schemaSQL); err != nil {
+		return err
+	}
+	if _, err := database.Exec(`
+		INSERT INTO reminder_fired (task_id, due_at, occurrence, fired_at, kind)
+		SELECT task_id, due_at, occurrence, fired_at, kind FROM ` + legacyTable); err != nil {
+		return err
+	}
+	if _, err := database.Exec("DROP TABLE " + legacyTable); err != nil {
+		return err
+	}
+	_, err = database.Exec(schemaSQL)
+	return err
 }
 
 func columnExists(database *sql.DB, table, column string) (bool, error) {
@@ -620,7 +660,11 @@ type taskEntity struct {
 
 // ApplyPullChange 把服务端变更落到本地投影；遇到墓碑时保留本地待同步操作并标记已删除。
 func (d *DB) ApplyPullChange(ctx context.Context, change PullChange, location *time.Location) error {
-	if change.EntityType != "task" {
+	switch change.EntityType {
+	case "moduleSetting":
+		return d.applyModuleSettingChange(ctx, change)
+	case "task":
+	default:
 		return nil
 	}
 	if location == nil {
@@ -682,6 +726,126 @@ func (d *DB) ApplyPullChange(ctx context.Context, change PullChange, location *t
 		return err
 	}
 	return d.syncReminderFromTask(ctx, taskID, entity.Title, dueDate, dueTime, status, location)
+}
+
+// applyModuleSettingChange 把 /sync 拉取的模块开关写入本地投影。
+// delete 或 enabled 为 null 时清除该行，表示服务端没有可用状态。
+func (d *DB) applyModuleSettingChange(ctx context.Context, change PullChange) error {
+	module := strings.TrimSpace(change.EntityID)
+	var entity struct {
+		Module    string `json:"module"`
+		Enabled   *bool  `json:"enabled"`
+		UpdatedAt string `json:"updatedAt"`
+	}
+	if len(change.Entity) > 0 {
+		if err := json.Unmarshal(change.Entity, &entity); err != nil {
+			return fmt.Errorf("解析拉取模块开关失败：%w", err)
+		}
+		if entity.Module != "" {
+			module = strings.TrimSpace(entity.Module)
+		}
+	}
+	if module == "" {
+		return nil
+	}
+	if change.Op == "delete" || entity.Enabled == nil {
+		return d.DeleteLocalModule(ctx, module)
+	}
+	updatedAt := time.Now().UTC()
+	if parsed, err := time.Parse(time.RFC3339Nano, entity.UpdatedAt); err == nil {
+		updatedAt = parsed.UTC()
+	}
+	return d.UpsertLocalModule(ctx, module, *entity.Enabled, updatedAt)
+}
+
+/* ---------- 本地模块状态投影 ---------- */
+
+// LocalModule 是模块开关的本地投影；不属于 D-4 三个同步表。
+type LocalModule struct {
+	Module    string
+	Enabled   bool
+	UpdatedAt time.Time
+}
+
+// UpsertLocalModule 写入或更新模块开关。
+func (d *DB) UpsertLocalModule(ctx context.Context, module string, enabled bool, updatedAt time.Time) error {
+	module = strings.TrimSpace(module)
+	switch module {
+	case "tasks", "finance", "health":
+	default:
+		return nil
+	}
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	_, err := d.sql.ExecContext(ctx, `
+		INSERT INTO local_modules (module, enabled, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(module) DO UPDATE SET
+			enabled = excluded.enabled,
+			updated_at = excluded.updated_at`,
+		module, boolToInt(enabled), updatedAt.UTC().Format(timeFormat),
+	)
+	if err != nil {
+		return fmt.Errorf("写入本地模块状态失败：%w", err)
+	}
+	return nil
+}
+
+// DeleteLocalModule 清除模块开关投影。
+func (d *DB) DeleteLocalModule(ctx context.Context, module string) error {
+	if _, err := d.sql.ExecContext(ctx, `DELETE FROM local_modules WHERE module = ?`, module); err != nil {
+		return fmt.Errorf("删除本地模块状态失败：%w", err)
+	}
+	return nil
+}
+
+// ListLocalModules 返回最近一次同步得到的模块开关状态。
+func (d *DB) ListLocalModules(ctx context.Context) ([]LocalModule, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT module, enabled, updated_at FROM local_modules ORDER BY module ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("读取本地模块状态失败：%w", err)
+	}
+	defer rows.Close()
+
+	var items []LocalModule
+	for rows.Next() {
+		var item LocalModule
+		var enabled int
+		var updatedAt string
+		if err := rows.Scan(&item.Module, &enabled, &updatedAt); err != nil {
+			return nil, fmt.Errorf("读取本地模块状态失败：%w", err)
+		}
+		item.Enabled = enabled == 1
+		item.UpdatedAt = parseTimeValue(updatedAt)
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历本地模块状态失败：%w", err)
+	}
+	return items, nil
+}
+
+// ModuleEnabled 返回模块开关；known=false 表示本地尚无该模块状态。
+func (d *DB) ModuleEnabled(ctx context.Context, module string) (bool, bool, error) {
+	var enabled int
+	err := d.sql.QueryRowContext(ctx,
+		`SELECT enabled FROM local_modules WHERE module = ?`, module).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("读取本地模块状态失败：%w", err)
+	}
+	return enabled == 1, true, nil
+}
+
+func boolToInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 // applyTaskTombstone 处理删除变更：本地标已删除；若存在待同步操作则保留并标记“记录已删除”。
@@ -1309,8 +1473,9 @@ func (d *DB) DueReminderCandidates(ctx context.Context, from, to time.Time) ([]R
 }
 
 // MarkReminderFired 持久化去重键 (taskId, dueAt, occurrence)。
+// kind=skipped 表示模块停用期间到期、按 AC-FR09-16 不补弹。
 func (d *DB) MarkReminderFired(ctx context.Context, task ReminderTask, kind string) error {
-	if kind != "due" && kind != "missed" {
+	if kind != "due" && kind != "missed" && kind != "skipped" {
 		return fmt.Errorf("提醒类型非法：%s", kind)
 	}
 	_, err := d.sql.ExecContext(ctx, `

@@ -37,7 +37,7 @@ type Backend interface {
 	SetHotkey(text string) (string, bool, error)
 
 	Modules(ctx context.Context) (any, error)
-	SetModuleEnabled(ctx context.Context, module string, enabled bool) (any, error)
+	SetModuleEnabled(ctx context.Context, module string, enabled bool, force ...bool) (any, error)
 
 	CaptureParse(ctx context.Context, text string, selection ...capture.Selection) (any, error)
 	CaptureCommit(ctx context.Context, text string, selection ...capture.Selection) (any, error)
@@ -331,6 +331,7 @@ func (b *Bridge) dispatch(ctx context.Context, req request) (any, *rpcError) {
 		var params struct {
 			Module  string `json:"module"`
 			Enabled bool   `json:"enabled"`
+			Force   bool   `json:"force"`
 		}
 		if err := decodeParams(req.Params, &params); err != nil {
 			return nil, err
@@ -340,7 +341,7 @@ func (b *Bridge) dispatch(ctx context.Context, req request) (any, *rpcError) {
 		default:
 			return nil, &rpcError{Code: "invalid_params", Message: "module 必须是 tasks、finance 或 health"}
 		}
-		result, err := b.backend.SetModuleEnabled(ctx, params.Module, params.Enabled)
+		result, err := b.backend.SetModuleEnabled(ctx, params.Module, params.Enabled, params.Force)
 		if err != nil {
 			return nil, mapError(err)
 		}

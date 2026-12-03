@@ -28,6 +28,8 @@ const (
 type Store interface {
 	DueReminderCandidates(ctx context.Context, from, to time.Time) ([]localdb.ReminderTask, error)
 	MarkReminderFired(ctx context.Context, task localdb.ReminderTask, kind string) error
+	// ModuleEnabled 返回模块开关；known=false 表示本地尚无该模块状态（视为启用）。
+	ModuleEnabled(ctx context.Context, module string) (enabled bool, known bool, err error)
 }
 
 // Notifier 是系统通知适配器。
@@ -155,6 +157,27 @@ func (e *Engine) Check(ctx context.Context, startup bool) error {
 		e.setError(err)
 		return err
 	}
+
+	// AC-FR09-16：任务模块停用期间不弹提醒，也不在重新启用后补弹；
+	// 到期的候选静默标记为 skipped，重新启用后按后续到期规则继续。
+	enabled, known, err := e.store.ModuleEnabled(ctx, "tasks")
+	if err != nil {
+		e.setError(err)
+		return err
+	}
+	if known && !enabled {
+		for _, task := range tasks {
+			if markErr := e.store.MarkReminderFired(ctx, task, "skipped"); markErr != nil {
+				e.logger.Warn("mark skipped reminder failed", "taskId", task.TaskID, "err", markErr)
+			}
+		}
+		if len(tasks) > 0 {
+			e.logger.Info("tasks module disabled; skipped reminders", "count", len(tasks))
+		}
+		e.setError(nil)
+		return nil
+	}
+
 	if len(tasks) == 0 {
 		e.setError(nil)
 		return nil

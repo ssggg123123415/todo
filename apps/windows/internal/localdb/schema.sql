@@ -125,12 +125,21 @@ CREATE TABLE IF NOT EXISTS reminder_tasks (
 CREATE INDEX IF NOT EXISTS ix_reminder_tasks_due ON reminder_tasks(status, due_at);
 
 -- 提醒去重记录，主键即 (taskId, dueAt, occurrence)；弹窗出现后持久化。
+-- skipped 表示模块停用期间到期、按 AC-FR09-16 不补弹的项。
 CREATE TABLE IF NOT EXISTS reminder_fired (
     task_id    TEXT NOT NULL,
     due_at     TEXT NOT NULL,
     occurrence TEXT NOT NULL DEFAULT '',
     fired_at   TEXT NOT NULL,
-    kind       TEXT NOT NULL CHECK (kind IN ('due','missed')),
+    kind       TEXT NOT NULL CHECK (kind IN ('due','missed','skipped')),
     PRIMARY KEY (task_id, due_at, occurrence)
 );
 CREATE INDEX IF NOT EXISTS ix_reminder_fired_at ON reminder_fired(fired_at);
+
+-- 模块开关的本地投影（客户端扩展，不属于 D-4 三个同步表，不进 /sync）。
+-- 离线期间以最近一次同步/拉取的状态判断模块是否可用（PRD FR-08、AC-FR09-04/16）。
+CREATE TABLE IF NOT EXISTS local_modules (
+    module     TEXT PRIMARY KEY CHECK (module IN ('tasks','finance','health')),
+    enabled    INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    updated_at TEXT NOT NULL
+);

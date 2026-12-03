@@ -60,6 +60,8 @@ D-7 未定义模块开关类命令；服务端已提供 `GET /modules` 与 `PATC
 - `modules.list` 返回 `{available, reason?, message?, items:[{module,enabled,updatedAt}]}`；模块固定按 `tasks/finance/health` 三条返回。未配置连接、离线或服务不可达时 `available:false` 并带 `reason/message`，设置页据此置灰开关并展示原因；`enabled` 为 `null` 表示尚无服务端状态。
 - `modules.setEnabled` 入参 `{module,enabled}`，返回 `{applied, reason?, message?, pendingCount?, hasDraft?, items}`；`items` 始终为客户端已知的服务端状态，用于失败时以响应为准刷新开关，不做本地乐观更新。
 - 停用前客户端检查本地 `sync_queue` 与捕获草稿，非空时返回 `{applied:false, blocked:true, reason:"LOCAL_DATA_PENDING"}`（服务端无此信息，属客户端职责）。
+- 用户明确选择放弃本地未同步内容时，前端可再次调用并携带可选 `force:true`（CAP-GAP-06 扩展），跳过队列/草稿阻断；队列行不删除，按 AC-FR09-07 保留并等待重新启用后重试。
+- 模块状态同时写入本地 `local_modules`（见 CAP-GAP-10）；离线时 `modules.list` 返回 `available:false, reason:"offline"`，`items` 来自最近一次同步的本地投影，供设置页置灰并展示原因。
 - 服务端 409（如 `RESTORE_IN_PROGRESS`）、422、401、429、426 以 `reason=code` + `message` 返回；`bridge` 层仍按闭集错误码透传 `MODULE_DISABLED`，前端统一显示“模块已停用”。
 - 模块停用后前端隐藏对应导航入口；直接访问被停用模块路由时展示“模块已停用”占位，不渲染业务页。
 
@@ -95,6 +97,15 @@ D-7 未定义模块开关类命令；服务端已提供 `GET /modules` 与 `PATC
 - 壳层只保留能力层：WebView2 注入 shim（`__TODO_BASE_PATH__`/`__TODO_HOST_INFO__`/`__TODO_HOST__`）、托盘、热键、提醒、本地队列与同步引擎；业务页面全部来自 `apps/web`。
 - 新增同源 `/api/*` 反代：把 Web UI 的 REST/SSE 请求转发到设置里的服务端地址，避免跨域与放宽 CSP（`connect-src 'self'`）。服务地址未配置时返回 503，上游不可达返回 502。
 - 已知差异：捕获小窗现在直接渲染 `apps/web` 的 CapturePage（完整布局），旧手写紧凑解析预览随整改删除。
+
+### CAP-GAP-10 本地模块状态表与停用提醒抑制
+
+描述（AC-FR09-04/07/16 的客户端数据基础）：
+
+- 新增本地表 `local_modules(module TEXT PRIMARY KEY, enabled INTEGER, updated_at TEXT)`，保存最近一次同步/拉取的模块开关；**不属于 D-4 三个同步表，也不进入 `/sync` 推送**。旧库随本地库启动时的幂等建表自动补齐，无额外列迁移。
+- `/sync/pull` 的 `moduleSetting` 变更写入该表；`op=delete` 或 `enabled=null` 时清除对应行。客户端重启时用该表恢复离线状态，`modules.list` 离线返回其投影。
+- 该表属“不参与记录级冲突的单行原子更新”（AC-FR06-11），只读投影，不产生 `sync_queue` 操作，不纳入备份/导出。
+- 提醒去重表 `reminder_fired.kind` 增加 `skipped`：任务模块停用期间到期的提醒静默记为 `skipped`，不弹窗；重新启用后不补弹，后续到期按正常规则恢复（AC-FR09-16）。旧库通过表重建迁移补齐该枚举。
 
 ## 三、实现说明（非缺口）
 
