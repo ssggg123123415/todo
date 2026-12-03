@@ -1,0 +1,94 @@
+【模板说明，打包时删除本段】
+- 维护：QA/发布
+- 用法：复制到服务端 Windows 产物 zip 根目录，文件名保持 启动说明.txt，替换正文中的 <版本> 后删除本段。
+- 端口口径：正文只写程序默认 127.0.0.1:8080；18091 仅作为示例/隔离端口单独标注，不作为默认值。
+【模板说明结束】
+
+Todo 服务端（Windows x64）启动说明
+====================================
+
+版本
+----
+<版本>（与同批客户端、Web 版本号一致；以 GET /api/healthz 回显为准）
+
+系统要求
+--------
+- Windows 10 / 11 x64
+- 无需 Node、Go 或独立数据库服务；SQLite 由程序内置
+
+包内容
+------
+- todo-api.exe
+- db/                       数据库迁移脚本
+- openapi/openapi.yaml      接口契约
+- 启动说明.txt              本文件
+
+快速启动
+--------
+1. 将本压缩包解压到任意可写目录（如 D:\todo-api）。
+2. 打开 PowerShell 或命令提示符，进入该目录；下文命令均在该目录执行。
+3. 设置路径变量。压缩包布局与源码目录不同，必须显式指定迁移脚本与契约路径：
+
+   PowerShell：
+     $env:TODO_MIGRATIONS_DIR = "db"
+     $env:TODO_OPENAPI_PATH = "openapi\openapi.yaml"
+     $env:TODO_DB_PATH = "data\todo.db"
+     .\todo-api.exe
+
+   命令提示符：
+     set TODO_MIGRATIONS_DIR=db
+     set TODO_OPENAPI_PATH=openapi\openapi.yaml
+     set TODO_DB_PATH=data\todo.db
+     todo-api.exe
+
+4. 控制台出现 database ready 与 listening 即启动成功。
+5. 浏览器访问健康检查：http://127.0.0.1:8080/api/healthz
+   返回 200，且 version 字段为本说明的版本号。
+
+默认值与可选环境变量
+--------------------
+- TODO_LISTEN_ADDR：默认 127.0.0.1:8080（仅本机回环）
+- TODO_DB_PATH：默认 data\todo.db（相对当前工作目录）
+- TODO_MIGRATIONS_DIR：源码目录默认 ../../db；解压包请改为 db
+- TODO_OPENAPI_PATH：源码目录默认 ../../openapi/openapi.yaml；解压包请改为 openapi\openapi.yaml
+- TODO_RATE_LIMIT_PER_MINUTE：默认 300
+- TODO_MAX_BODY_BYTES：默认 1048576
+
+示例/隔离端口（非默认，仅测试或多实例并存时使用）
+------------------------------------------------
+默认 8080 已被本机其他实例占用、或需要做验收隔离时，可临时改用 18091：
+
+  PowerShell：
+     $env:TODO_LISTEN_ADDR = "127.0.0.1:18091"
+
+  命令提示符：
+     set TODO_LISTEN_ADDR=127.0.0.1:18091
+
+随后访问 http://127.0.0.1:18091/api/healthz；客户端连接地址同步改为 http://127.0.0.1:18091/api。
+正式使用请保持默认 127.0.0.1:8080。
+
+客户端连接
+----------
+- Windows 客户端填写地址：http://127.0.0.1:8080/api
+- 密码：首次初始化时设置；之后由部署者提供给使用者
+
+数据位置与备份
+--------------
+- 默认数据库文件：解压目录下的 data\todo.db
+- 可用 TODO_DB_PATH 指定其他位置；停止服务后整目录复制即可完成备份
+- 不要把数据库文件放在只读目录或网络盘
+
+停止
+----
+- 在服务端窗口按 Ctrl+C；确认进程退出后再备份或替换程序。
+
+故障排查
+--------
+- 8080 被占用：程序启动前会自检并退出，报 address already in use。请停止占用该端口的程序，或按上文改用隔离端口；不要贸然结束来源不明的进程。
+- 找不到迁移脚本：确认已设置 TODO_MIGRATIONS_DIR=db，且 db 目录与 todo-api.exe 同级。
+- 契约文件缺失：确认 openapi\openapi.yaml 存在，并设置 TODO_OPENAPI_PATH。
+- 数据目录不可写：改用可写目录，或通过 TODO_DB_PATH 指向可写路径。
+
+数据安全边界
+------------
+本服务仅面向本机回环 HTTP（127.0.0.1），不提供 HTTPS、域名或公网访问配置；请勿直接暴露到公网。
