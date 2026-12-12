@@ -87,6 +87,9 @@ type App struct {
 	statusMu   sync.Mutex
 	statusText string
 
+	syncEventMu   sync.Mutex
+	lastSyncEvent string
+
 	autostartMu  sync.Mutex
 	autostartErr string
 }
@@ -1543,6 +1546,7 @@ func (a *App) SetLocalTaskStatus(ctx context.Context, taskID, status string) (an
 			}
 			return nil, err
 		}
+		a.refreshSyncStatus()
 		a.wakeSync()
 		a.logger.Info("local task status changed", "taskId", taskID, "status", status, "queued", true)
 		return map[string]any{"taskId": taskID, "status": status, "queued": true}, nil
@@ -1575,6 +1579,7 @@ func (a *App) SetLocalTaskStatus(ctx context.Context, taskID, status string) (an
 		return nil, err
 	}
 	if queued {
+		a.refreshSyncStatus()
 		a.wakeSync()
 	}
 	a.logger.Info("local task status changed", "taskId", taskID, "status", status, "queued", queued)
@@ -1970,9 +1975,43 @@ func (a *App) getAutostartError() string {
 
 /* ---------- 托盘状态 ---------- */
 
+// emitSyncState 在同步状态变化时向 Web 推送 sync.stateChanged（D-7 §2.5）。
+// 首屏就绪前的状态由 AppReady 统一补发，避免事件落在空页面。
+func (a *App) emitSyncState() {
+	if a.host == nil {
+		return
+	}
+	a.readyMu.Lock()
+	ready := a.ready
+	a.readyMu.Unlock()
+	if !ready {
+		return
+	}
+
+	state, err := a.SyncState(context.Background())
+	if err != nil {
+		a.logger.Warn("build sync state failed", "err", err)
+		return
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return
+	}
+	a.syncEventMu.Lock()
+	if string(data) == a.lastSyncEvent {
+		a.syncEventMu.Unlock()
+		return
+	}
+	a.lastSyncEvent = string(data)
+	a.syncEventMu.Unlock()
+
+	a.host.Emit("sync.stateChanged", state)
+}
+
 func (a *App) refreshSyncStatus() {
-	// 只读状态与托盘无关：Web 端即使没有托盘也要收到离线只读通知。
+	// 只读状态与同步状态均与托盘无关：Web 端即使没有托盘也要收到推送。
 	a.syncReadOnlyState()
+	a.emitSyncState()
 	if a.shell == nil {
 		return
 	}
