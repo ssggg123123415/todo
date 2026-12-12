@@ -124,6 +124,13 @@ export function HostProvider({ children }: { children: ReactNode }) {
       })
       .catch(() => {
         // 同步状态不可用不阻塞页面
+      })
+      .finally(() => {
+        // D-7 §2.4：首屏可交互后通知壳层，壳层才会投递待处理深链与一次性 notice。
+        // 缺失该调用会导致运行中深链只入待处理队列、界面不跳转。
+        void transport.call('app.ready').catch(() => {
+          // 壳层未实现或暂不可用时保持页面可用
+        });
       });
 
     const unsubscribe = [
