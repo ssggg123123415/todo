@@ -17,7 +17,7 @@ import { t, type MessageKey } from '../i18n/messages';
 import { useRouter } from '../router/RouterProvider';
 import { errorMessage } from '../utils/errorText';
 import { formatDateTime } from '../utils/format';
-import { moduleLabel, syncLabel } from '../utils/labels';
+import { moduleLabel, syncErrorLabel, syncLabel } from '../utils/labels';
 import { useAsync } from '../utils/useAsync';
 
 function isValidTimezone(timezone: string): boolean {
@@ -283,6 +283,9 @@ export function SettingsPage() {
   // version_unsupported 不提供重试；修改输入后清空结果即可再次测试。
   const testBlocked =
     testResult !== null && !testResult.ok && testResult.code === 'version_unsupported';
+  // D-7 §2.3：failed 不计入 pendingCount，需单独展示失败项数与可读原因。
+  const failedCount = syncState?.counts?.failed ?? 0;
+  const syncErrorText = syncState?.lastError ? syncErrorLabel(syncState.lastError) : null;
 
   return (
     <div className="page">
@@ -671,18 +674,32 @@ export function SettingsPage() {
           }
         >
           {syncState ? (
-            <div className="kv">
-              <span className="kv-key">{t('settings.syncState')}</span>
-              <span className="kv-value">{syncLabel(syncState.state)}</span>
-              <span className="kv-key">{t('settings.pendingCount')}</span>
-              <span className="kv-value">{syncState.pendingCount}</span>
-              <span className="kv-key">{t('settings.pullSeq')}</span>
-              <span className="kv-value">{syncState.pullSeq}</span>
-              <span className="kv-key">{t('settings.epoch')}</span>
-              <span className="kv-value">{syncState.epoch}</span>
-              <span className="kv-key">{t('settings.lastSyncedAt')}</span>
-              <span className="kv-value">{formatDateTime(syncState.lastSyncedAt)}</span>
-            </div>
+            <>
+              <div className="kv">
+                <span className="kv-key">{t('settings.syncState')}</span>
+                <span className="kv-value">{syncLabel(syncState.state)}</span>
+                <span className="kv-key">{t('settings.pendingCount')}</span>
+                <span className="kv-value">{syncState.pendingCount}</span>
+                <span className="kv-key">{t('settings.pullSeq')}</span>
+                <span className="kv-value">{syncState.pullSeq}</span>
+                <span className="kv-key">{t('settings.epoch')}</span>
+                <span className="kv-value">{syncState.epoch}</span>
+                <span className="kv-key">{t('settings.lastSyncedAt')}</span>
+                <span className="kv-value">{formatDateTime(syncState.lastSyncedAt)}</span>
+              </div>
+              {failedCount > 0 || syncErrorText ? (
+                <div
+                  className="banner banner-warning"
+                  role="status"
+                  style={{ marginTop: 'var(--space-3)' }}
+                >
+                  {failedCount > 0
+                    ? t('settings.failedSummary').replace('{count}', String(failedCount))
+                    : ''}
+                  {syncErrorText ? `${failedCount > 0 ? '：' : ''}${syncErrorText}` : ''}
+                </div>
+              ) : null}
+            </>
           ) : (
             <p className="muted">{t('common.loading')}</p>
           )}

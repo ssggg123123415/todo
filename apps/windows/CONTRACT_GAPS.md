@@ -107,6 +107,14 @@ D-7 未定义模块开关类命令；服务端已提供 `GET /modules` 与 `PATC
 - 该表属“不参与记录级冲突的单行原子更新”（AC-FR06-11），只读投影，不产生 `sync_queue` 操作，不纳入备份/导出。
 - 提醒去重表 `reminder_fired.kind` 增加 `skipped`：任务模块停用期间到期的提醒静默记为 `skipped`，不弹窗；重新启用后不补弹，后续到期按正常规则恢复（AC-FR09-16）。旧库通过表重建迁移补齐该枚举。
 
+### CAP-GAP-11 同步失败原因码文案映射
+
+D-7 §2.3 只定义 `lastError = {code, message, at}` 的结构，未给出 `code` 的闭集与对应文案；D-4 §五“错误到状态映射”列出的服务端码（`MODULE_DISABLED`、`VERSION_CONFLICT`、`GONE`、`RESTORE_IN_PROGRESS`、`BACKUP_IN_PROGRESS`、`RATE_LIMITED`、`VERSION_UNSUPPORTED` 等）为客户端实际收到的值。客户端处理（**仅登记，不改冻结契约**）：
+
+- Web 设置页按码映射到文案键（`MODULE_DISABLED` 复用 D-7 §2.9 既有 `module_disabled` 语义的“模块已停用”），未知码回落壳层 `lastError.message`，再回落通用文案；不把原始码直接展示给用户。
+- 失败项数取 `syncState.counts.failed` 单独展示；`pendingCount` 口径不变，仍为 `pending + conflict`，`failed` 不计入待同步数。
+- 重试成功（`sync.retry` 后推送成功）时 `counts.failed` 与 `lastError` 由壳层同步清除，设置页随 `sync.stateChanged` 自动刷新，无需重启。
+
 ## 三、实现说明（非缺口）
 
 - `settings.testConnection` 不写入设置；`setAutostart/setHotkey` 失败以结果对象返回，不抛 RPC 异常。

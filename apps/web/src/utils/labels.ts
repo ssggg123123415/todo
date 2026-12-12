@@ -101,6 +101,25 @@ export function syncLabel(state: string): string {
   return t(SYNC_KEYS[state] ?? 'sync.failed');
 }
 
+/** D-4 §五 错误到状态映射的原因码；未知码回落壳层 message。 */
+const SYNC_ERROR_KEYS: Record<string, MessageKey> = {
+  MODULE_DISABLED: 'common.moduleDisabled',
+  VERSION_CONFLICT: 'sync.error.versionConflict',
+  GONE: 'sync.error.gone',
+  RESTORE_IN_PROGRESS: 'sync.error.restoreInProgress',
+  BACKUP_IN_PROGRESS: 'sync.error.backupInProgress',
+  RATE_LIMITED: 'sync.error.rateLimited',
+  VERSION_UNSUPPORTED: 'sync.error.versionUnsupported',
+  REJECTED: 'sync.error.rejected',
+};
+
+export function syncErrorLabel(error: { code?: string; message?: string }): string {
+  const key = SYNC_ERROR_KEYS[(error.code ?? '').trim()];
+  if (key) return t(key);
+  const message = (error.message ?? '').trim();
+  return message || t('sync.error.unknown');
+}
+
 export function budgetStatusLabel(status: string): string {
   return t(BUDGET_STATUS_KEYS[status] ?? 'finance.budgetStatus.ended');
 }

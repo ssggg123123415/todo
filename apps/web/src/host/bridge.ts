@@ -25,13 +25,23 @@ export interface SyncConflict {
 export interface SyncError {
   code: string;
   message: string;
-  at: string;
+  at?: string;
+}
+
+/** D-7 §2.3 队列按状态实时计数 */
+export interface SyncCounts {
+  pending: number;
+  submitting: number;
+  failed: number;
+  conflict: number;
+  total: number;
 }
 
 /** D-7 §2.3 六态 + 游标 */
 export interface SyncState {
   state: SyncStatus;
   pendingCount: number;
+  counts?: SyncCounts;
   conflict: SyncConflict | null;
   lastError: SyncError | null;
   pullSeq: number;
