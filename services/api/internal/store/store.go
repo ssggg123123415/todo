@@ -144,8 +144,9 @@ func (s *Store) RevokeSession(ctx context.Context, id, reason string, now time.T
 	return nil
 }
 
-// ResetPassword 由本机管理员执行：在一个事务内更新密码，并吊销全部会话与 MCP 凭据；
-// 不删除任何业务数据。返回本次被吊销的会话数。
+// ResetPassword 由本机管理员执行：在一个事务内更新密码，吊销全部会话与 MCP 凭据，
+// 并把当前激活的设备绑定以 unbound 收尾、释放唯一激活槽，使原设备可用同一设备密钥
+// 重新登录后绑定；不删除任何业务数据。返回本次被吊销的会话数。
 func (s *Store) ResetPassword(ctx context.Context, passwordHash, passwordAlgo string, now time.Time) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -162,6 +163,16 @@ func (s *Store) ResetPassword(ctx context.Context, passwordHash, passwordAlgo st
 	}
 	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
 		return 0, ErrNotFound
+	}
+
+	// 保留绑定历史并释放唯一激活槽：与强制解绑一致，以 unbound 收尾。
+	// release_reason 沿用 schema 既有的 admin_force（重置密码由本机管理员执行，
+	// 冻结 schema 未定义独立枚举，不为此新建迁移）。
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE device_binding
+		 SET status = 'unbound', active_slot = NULL, unbound_at = ?, release_reason = 'admin_force'
+		 WHERE active_slot = 1`, timestamp); err != nil {
+		return 0, fmt.Errorf("release device binding: %w", err)
 	}
 
 	revoked, err := tx.ExecContext(ctx,

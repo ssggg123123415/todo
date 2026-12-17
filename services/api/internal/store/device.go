@@ -81,19 +81,42 @@ func (s *Store) BindDevice(ctx context.Context, sessionID, deviceKeyHash, displa
 		return Device{}, ErrDeviceAlreadyBound
 	}
 
-	id, err := newID()
-	if err != nil {
-		return Device{}, err
-	}
+	// 已解绑的历史绑定（密码重置或显式解绑）允许同一设备密钥重新占用激活槽：
+	// 复用原绑定行，保留设备历史并避开 device_key_hash 的唯一约束。
+	// 不同设备密钥在槽位空闲时仍会新建绑定，不会自动顶掉当前激活设备。
 	timestamp := storeTime(now)
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO device_binding (id, device_key_hash, display_name, platform, status, active_slot, bound_at)
-		 VALUES (?, ?, ?, 'windows', 'active', 1, ?)`,
-		id, deviceKeyHash, displayName, timestamp); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return Device{}, ErrDeviceAlreadyBound
+	var id string
+	err = tx.QueryRowContext(ctx,
+		"SELECT id FROM device_binding WHERE device_key_hash = ? AND status = 'unbound'",
+		deviceKeyHash).Scan(&id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		id, err = newID()
+		if err != nil {
+			return Device{}, err
 		}
-		return Device{}, fmt.Errorf("insert device: %w", err)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO device_binding (id, device_key_hash, display_name, platform, status, active_slot, bound_at)
+			 VALUES (?, ?, ?, 'windows', 'active', 1, ?)`,
+			id, deviceKeyHash, displayName, timestamp); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+				return Device{}, ErrDeviceAlreadyBound
+			}
+			return Device{}, fmt.Errorf("insert device: %w", err)
+		}
+	case err != nil:
+		return Device{}, fmt.Errorf("look up device binding: %w", err)
+	default:
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE device_binding
+			 SET display_name = ?, platform = 'windows', status = 'active', active_slot = 1,
+			     bound_at = ?, unbind_requested_at = NULL, unbound_at = NULL, release_reason = NULL
+			 WHERE id = ?`, displayName, timestamp, id); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+				return Device{}, ErrDeviceAlreadyBound
+			}
+			return Device{}, fmt.Errorf("reactivate device: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE session SET device_id = ? WHERE id = ?", id, sessionID); err != nil {
