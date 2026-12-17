@@ -27,6 +27,14 @@ const wantJSONContentType = "application/json; charset=utf-8"
 // 不读取也不写入 services/api/data/app.db，不监听任何端口。
 func newBaselineHandler(t *testing.T) http.Handler {
 	t.Helper()
+	handler, _ := newTestServer(t)
+	return handler
+}
+
+// newTestServer 与 newBaselineHandler 使用同一份临时库，同时返回 store 以便
+// 测试直接模拟本机运维命令（如 todo-admin reset-password）。
+func newTestServer(t *testing.T) (http.Handler, *store.Store) {
+	t.Helper()
 
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -53,11 +61,12 @@ func newBaselineHandler(t *testing.T) http.Handler {
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	server, err := api.New(cfg, store.New(database), logger, baselineVersion)
+	st := store.New(database)
+	server, err := api.New(cfg, st, logger, baselineVersion)
 	if err != nil {
 		t.Fatalf("create api server: %v", err)
 	}
-	return server.Handler()
+	return server.Handler(), st
 }
 
 func doRequest(t *testing.T, handler http.Handler, method, target, body string) *httptest.ResponseRecorder {
