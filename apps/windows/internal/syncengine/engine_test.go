@@ -56,6 +56,7 @@ type fakeAPI struct {
 	loginCount     int
 	loginStatus    int
 	acceptPassword string
+	bootstrapState string
 	pullUnauth     bool
 	pushUnauth     bool
 	pushBatches    []connection.SyncPushRequest
@@ -66,6 +67,15 @@ type fakeAPI struct {
 
 func (f *fakeAPI) handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/bootstrap", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		state := f.bootstrapState
+		f.mu.Unlock()
+		if state == "" {
+			state = "unverified"
+		}
+		writeTestJSON(w, http.StatusOK, map[string]string{"state": state})
+	})
 	mux.HandleFunc("/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
 			Password string `json:"password"`
@@ -169,6 +179,19 @@ func (f *fakeAPI) loginHits() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.loginCount
+}
+
+// setBootstrapState 切换 /bootstrap 返回的三态，用于模拟“读取连接时未初始化、随后完成初始化”。
+func (f *fakeAPI) setBootstrapState(state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bootstrapState = state
+}
+
+func (f *fakeAPI) setLoginStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loginStatus = status
 }
 
 func writeTestJSON(w http.ResponseWriter, status int, body any) {
@@ -778,5 +801,108 @@ func TestNetworkFailureDoesNotPauseAuthentication(t *testing.T) {
 	}
 	if pause := guard.Pause(url); pause != nil {
 		t.Fatalf("network failure must not pause authentication, got %+v", pause)
+	}
+}
+
+// TestUninitializedServerDoesNotPauseLogin 覆盖 GAP-06 路径二：首次 ensureSession 时
+// 服务端未初始化返回 401，不得登记 invalid_password 暂停。
+func TestUninitializedServerDoesNotPauseLogin(t *testing.T) {
+	api := &fakeAPI{loginStatus: http.StatusUnauthorized, bootstrapState: "uninitialized"}
+	engine, _ := newTestEngine(t, api)
+	guard := newTestGuard()
+	engine.opts.Guard = guard
+	ctx := context.Background()
+
+	err := engine.SyncNow(ctx)
+	if connErr := connection.AsError(err); connErr.Code != connection.CodeUninitialized {
+		t.Fatalf("SyncNow() error = %v, want server_uninitialized", err)
+	}
+	if pause := guard.Pause(engine.opts.ServerURL()); pause != nil {
+		t.Fatalf("uninitialized server must not pause automatic login, got %+v", pause)
+	}
+	status := engine.Status()
+	if status.AuthError != nil {
+		t.Fatalf("status.AuthError = %+v, want nil for uninitialized server", status.AuthError)
+	}
+	if status.Offline {
+		t.Fatalf("uninitialized server must not be reported as offline")
+	}
+
+	// 未初始化期间重复同步：仍然不产生暂停记录。
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should keep failing while the server is uninitialized")
+	}
+	if pause := guard.Pause(engine.opts.ServerURL()); pause != nil {
+		t.Fatalf("repeated uninitialized attempts must not pause, got %+v", pause)
+	}
+}
+
+// TestUninitializedPauseClearedAfterSetup 覆盖 GAP-06：旧版本按 401 登记的 invalid_password
+// 暂停在服务端仍为 uninitialized 时被自动解除；初始化完成后无需手动重试即可恢复同步。
+func TestUninitializedPauseClearedAfterSetup(t *testing.T) {
+	api := &fakeAPI{loginStatus: http.StatusUnauthorized, bootstrapState: "uninitialized"}
+	engine, _ := newTestEngine(t, api)
+	guard := newTestGuard()
+	engine.opts.Guard = guard
+	serverURL := engine.opts.ServerURL()
+	ctx := context.Background()
+
+	// 模拟旧版本遗留的暂停记录（来源正是首启流程里的 401）。
+	guard.Failed(serverURL, "sync.login", authguard.CodeInvalidPassword, "访问密码错误", 0)
+	if pause := guard.Pause(serverURL); pause == nil {
+		t.Fatalf("precondition: expected a stale invalid_password pause")
+	}
+
+	// 仍处于未初始化：本轮同步自动解除暂停，不再要求手动重试。
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should fail while the server is uninitialized")
+	}
+	if pause := guard.Pause(serverURL); pause != nil {
+		t.Fatalf("stale pause should be cleared for an uninitialized server, got %+v", pause)
+	}
+	if status := engine.Status(); status.AuthError != nil {
+		t.Fatalf("status.AuthError = %+v, want nil after clearing", status.AuthError)
+	}
+
+	// 初始化完成：无需任何显式 retry，下一轮同步直接成功。
+	api.setBootstrapState("unverified")
+	api.setLoginStatus(http.StatusOK)
+	if err := engine.SyncNow(ctx); err != nil {
+		t.Fatalf("SyncNow() error = %v, want recovery after setup", err)
+	}
+	if pause := guard.Pause(serverURL); pause != nil {
+		t.Fatalf("guard should stay clear after setup, got %+v", pause)
+	}
+	if status := engine.Status(); status.AuthError != nil || status.Offline {
+		t.Fatalf("status = %+v, want synced without auth error", status)
+	}
+}
+
+// TestInitializedServerStillPausesOnRealWrongPassword 锁定 GAP-06 的反向约束：
+// 服务端已初始化时真实 401 仍登记暂停，不会因为本次修复而放宽。
+func TestInitializedServerStillPausesOnRealWrongPassword(t *testing.T) {
+	api := &fakeAPI{loginStatus: http.StatusUnauthorized, bootstrapState: "unverified"}
+	engine, _ := newTestEngine(t, api)
+	guard := newTestGuard()
+	engine.opts.Guard = guard
+	ctx := context.Background()
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should fail with the wrong password")
+	}
+	pause := guard.Pause(engine.opts.ServerURL())
+	if pause == nil || pause.Code != authguard.CodeInvalidPassword {
+		t.Fatalf("pause = %+v, want invalid_password for an initialized server", pause)
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1", hits)
+	}
+	for i := 0; i < 2; i++ {
+		if err := engine.SyncNow(ctx); err == nil {
+			t.Fatalf("SyncNow() should keep returning the paused error")
+		}
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want still 1 while paused", hits)
 	}
 }

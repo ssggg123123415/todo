@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -484,5 +485,211 @@ func TestCredentialUpdateClearsPauseAfterRestart(t *testing.T) {
 	}
 	if hits := logins.Load(); hits != 2 {
 		t.Fatalf("login requests = %d, want 2 (one attempt after credential update)", hits)
+	}
+}
+
+// firstRunServer 模拟首启：/api/bootstrap 初始返回 uninitialized，/api/setup 成功后切到 unverified。
+// 未初始化期间 /api/auth/login 与服务端一致地返回 401，但不产生暂停。
+type firstRunServer struct {
+	logins atomic.Int32
+	state  atomic.Value // string
+	accept string
+	server *httptest.Server
+}
+
+func newFirstRunServer(t *testing.T, accept string) *firstRunServer {
+	t.Helper()
+	fake := &firstRunServer{accept: accept}
+	fake.state.Store("uninitialized")
+	fake.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": fake.state.Load().(string)})
+		case "/api/setup":
+			// 与真实服务端一致：先写状态码再写响应体。
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok", "createdAt": "2026-12-18T00:00:00Z"})
+		case "/api/auth/login":
+			fake.logins.Add(1)
+			if fake.state.Load().(string) == "uninitialized" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "UNAUTHORIZED", "message": "unauthorized"})
+				return
+			}
+			var payload struct {
+				Password string `json:"password"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			if payload.Password != fake.accept {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "UNAUTHORIZED", "message": "unauthorized"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case "/api/modules":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"module": "tasks", "enabled": true, "updatedAt": "2026-12-18T00:00:00Z"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fake.server.Close)
+	return fake
+}
+
+func (f *firstRunServer) setState(state string) { f.state.Store(state) }
+
+// baseURL 返回服务基址；服务地址按部署约定包含 /api。
+func (f *firstRunServer) baseURL() string { return f.server.URL + "/api" }
+
+// TestUninitializedConnectionDoesNotRecordPause 覆盖 GAP-06 路径一与“错误码不污染暂停记录”：
+// 首启未初始化时保存连接并触发后台登录，错误码为 server_uninitialized，且不写任何暂停记录。
+func TestUninitializedConnectionDoesNotRecordPause(t *testing.T) {
+	server := newFirstRunServer(t, correctPassword)
+	dir := t.TempDir()
+	app := newAuthTestAppInDir(t, dir)
+	ctx := context.Background()
+
+	if err := app.SaveConnection(server.baseURL(), correctPassword); err != nil {
+		t.Fatalf("SaveConnection() error = %v", err)
+	}
+
+	// 连接测试与模块列表都不得把未初始化当成密码错误。
+	if _, err := app.TestConnection(ctx, server.baseURL(), ""); err == nil {
+		t.Fatalf("TestConnection() should report server_uninitialized")
+	} else if code := connection.AsError(err).Code; code != connection.CodeUninitialized {
+		t.Fatalf("TestConnection() code = %q, want server_uninitialized", code)
+	}
+	result, err := app.Modules(ctx)
+	if err != nil {
+		t.Fatalf("Modules() error = %v", err)
+	}
+	if reason := moduleReason(t, result); reason != connection.CodeUninitialized {
+		t.Fatalf("Modules() reason = %q, want server_uninitialized", reason)
+	}
+	// 捕获同样不把未初始化当成凭据错误：回落本地草稿，仍不写暂停记录。
+	preview, err := app.CaptureParse(ctx, "明天 19:00 交作业")
+	if err != nil {
+		t.Fatalf("CaptureParse() error = %v, want local fallback", err)
+	}
+	if parsed, ok := preview.(capture.Result); !ok || parsed.Source != "local" {
+		t.Fatalf("preview = %+v, want local fallback for uninitialized server", preview)
+	}
+	if pause := app.authPause(server.baseURL(), "test.check"); pause != nil {
+		t.Fatalf("uninitialized server must not register a pause, got %+v", pause)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, authPauseFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("auth-pause.json must not be written for uninitialized server (err %v)", statErr)
+	}
+}
+
+// TestSetupCompletionClearsPauseAutomatically 覆盖 GAP-06 的自动恢复：
+// 初始化完成后由 /api/setup 成功回调解除误登记暂停，无需手动重试即可继续认证。
+func TestSetupCompletionClearsPauseAutomatically(t *testing.T) {
+	server := newFirstRunServer(t, correctPassword)
+	dir := t.TempDir()
+	app := newAuthTestAppInDir(t, dir)
+	ctx := context.Background()
+
+	if err := app.SaveConnection(server.baseURL(), correctPassword); err != nil {
+		t.Fatalf("SaveConnection() error = %v", err)
+	}
+	// 模拟旧版本在未初始化期间遗留的暂停（含持久化记录）。
+	app.authGuard().Failed(server.baseURL(), "sync.login", connection.CodeInvalidPassword, "访问密码错误", 0)
+	if pause := app.authPause(server.baseURL(), "stale.check"); pause == nil {
+		t.Fatalf("precondition: expected a stale invalid_password pause")
+	}
+
+	server.setState("unverified")
+	app.onServerInitialized()
+
+	if pause := app.authPause(server.baseURL(), "after.setup"); pause != nil {
+		t.Fatalf("pause should be cleared once setup completes, got %+v", pause)
+	}
+	if record, err := authguard.NewFileStore(filepath.Join(dir, authPauseFileName)).Load(); err != nil || record.Code != "" {
+		t.Fatalf("persisted pause record should be removed, got %+v (err %v)", record, err)
+	}
+
+	// 不需要任何手动重试：下一轮模块读取直接用已保存凭据登录成功。
+	result, err := app.Modules(ctx)
+	if err != nil {
+		t.Fatalf("Modules() error = %v", err)
+	}
+	payload, ok := result.(map[string]any)
+	if !ok || payload["available"] != true {
+		t.Fatalf("result = %+v, want modules available after setup", result)
+	}
+	if hits := server.logins.Load(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1 (no manual retry required)", hits)
+	}
+}
+
+// TestSetupCompletionKeepsAccountLockPause 防止“初始化完成”成为放宽暂停的旁路。
+func TestSetupCompletionKeepsAccountLockPause(t *testing.T) {
+	server := newFirstRunServer(t, correctPassword)
+	app := newAuthTestAppInDir(t, t.TempDir())
+
+	if err := app.SaveConnection(server.baseURL(), correctPassword); err != nil {
+		t.Fatalf("SaveConnection() error = %v", err)
+	}
+	app.authGuard().Failed(server.baseURL(), "sync.login", connection.CodeAccountLocked, "连续登录失败次数过多，请稍后再试", 60)
+
+	app.onServerInitialized()
+
+	pause := app.authPause(server.baseURL(), "after.setup")
+	if pause == nil || pause.Code != connection.CodeAccountLocked {
+		t.Fatalf("pause = %+v, want account_locked kept", pause)
+	}
+}
+
+// TestRealWrongPasswordStillPausesAfterSetup 覆盖 GAP-06 的反向约束：
+// 服务端已初始化后真实密码错误仍然登记 invalid_password 暂停，且记录码不被未初始化污染。
+func TestRealWrongPasswordStillPausesAfterSetup(t *testing.T) {
+	server := newFirstRunServer(t, correctPassword)
+	dir := t.TempDir()
+	app := newAuthTestAppInDir(t, dir)
+	ctx := context.Background()
+
+	if err := app.SaveConnection(server.baseURL(), wrongPassword); err != nil {
+		t.Fatalf("SaveConnection() error = %v", err)
+	}
+	server.setState("unverified")
+
+	result, err := app.Modules(ctx)
+	if err != nil {
+		t.Fatalf("Modules() error = %v", err)
+	}
+	if reason := moduleReason(t, result); reason != connection.CodeInvalidPassword {
+		t.Fatalf("reason = %q, want invalid_password after initialization", reason)
+	}
+	pause := app.authPause(server.baseURL(), "real.wrong")
+	if pause == nil || pause.Code != connection.CodeInvalidPassword {
+		t.Fatalf("pause = %+v, want invalid_password", pause)
+	}
+	record, err := authguard.NewFileStore(filepath.Join(dir, authPauseFileName)).Load()
+	if err != nil {
+		t.Fatalf("Load() pause record error = %v", err)
+	}
+	if record.Code != connection.CodeInvalidPassword {
+		t.Fatalf("pause record code = %q, want invalid_password (never server_uninitialized)", record.Code)
+	}
+	if hits := server.logins.Load(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1", hits)
+	}
+
+	// 保存新凭据仍然是唯一的手动恢复入口之一。
+	if err := app.SaveConnection(server.baseURL(), correctPassword); err != nil {
+		t.Fatalf("SaveConnection() error = %v", err)
+	}
+	result, err = app.Modules(ctx)
+	if err != nil {
+		t.Fatalf("Modules() error = %v", err)
+	}
+	if payload, ok := result.(map[string]any); !ok || payload["available"] != true {
+		t.Fatalf("result = %+v, want modules available after credential update", result)
 	}
 }

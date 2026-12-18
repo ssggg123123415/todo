@@ -159,6 +159,87 @@ func TestTestConnectionInvalidPassword(t *testing.T) {
 	}
 }
 
+// TestLoginRejectedClassifiesUninitializedServer 覆盖 GAP-06 路径二：
+// 服务端未初始化时 /auth/login 也是 401，但必须返回 server_uninitialized，不能当成密码错误。
+func TestLoginRejectedClassifiesUninitializedServer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "uninitialized"})
+		case "/auth/login":
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "UNAUTHORIZED", "message": "unauthorized"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	_, err := New().Login(context.Background(), server.URL, "abcdefghijkl")
+	if err == nil || AsError(err).Code != CodeUninitialized {
+		t.Fatalf("Login() error = %v, want server_uninitialized", err)
+	}
+}
+
+// TestLoginRejectedStaysInvalidPasswordWhenInitialized 保证区分口径不放宽：
+// 服务端已初始化（bootstrap=unverified/verified）时，401 仍是 invalid_password。
+func TestLoginRejectedStaysInvalidPasswordWhenInitialized(t *testing.T) {
+	for _, state := range []string{"unverified", "verified"} {
+		t.Run(state, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/bootstrap":
+					_ = json.NewEncoder(w).Encode(map[string]any{"state": state})
+				case "/auth/login":
+					w.WriteHeader(http.StatusUnauthorized)
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": "UNAUTHORIZED", "message": "unauthorized"})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			_, err := New().Login(context.Background(), server.URL, "abcdefghijkl")
+			if err == nil || AsError(err).Code != CodeInvalidPassword {
+				t.Fatalf("Login() error = %v, want invalid_password", err)
+			}
+		})
+	}
+}
+
+// TestTestConnectionReclassifiesRejectedLoginAsUninitialized 覆盖首启竞态：
+// 读取 /bootstrap 时仍有 owner，登录前 owner 被清空，401 需按未初始化处理。
+func TestTestConnectionReclassifiesRejectedLoginAsUninitialized(t *testing.T) {
+	var bootstrapCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		case "/bootstrap":
+			bootstrapCalls++
+			state := "verified"
+			if bootstrapCalls > 1 {
+				state = "uninitialized"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": state})
+		case "/auth/login":
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "UNAUTHORIZED", "message": "unauthorized"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	_, err := New().Test(context.Background(), server.URL, "abcdefghijkl")
+	if err == nil || AsError(err).Code != CodeUninitialized {
+		t.Fatalf("Test() error = %v, want server_uninitialized", err)
+	}
+}
+
 func TestTestConnectionPasswordLength(t *testing.T) {
 	called := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

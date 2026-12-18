@@ -309,6 +309,10 @@ func (e *Engine) ensureSession(ctx context.Context, serverURL, password string) 
 		}
 	}
 
+	// 服务端尚未初始化时 /auth/login 一律 401，据此登记的 invalid_password 暂停不成立：
+	// 旧版本遗留的这类暂停在这里按 /bootstrap 的实际状态自动解除，不需要用户手动重试。
+	e.dropUninitializedPause(ctx, serverURL)
+
 	// 首次认证同样受凭据暂停约束：错误密码或锁定后不再自动消耗服务端失败次数。
 	if pause := e.opts.Guard.Check(serverURL, "sync.login"); pause != nil {
 		return "", authPauseError(pause, e.now())
@@ -371,6 +375,22 @@ func (e *Engine) noteAuthFailure(serverURL, source string, err error) {
 	case connection.CodeInvalidPassword, connection.CodeAccountLocked:
 		e.opts.Guard.Failed(serverURL, source, connErr.Code, connErr.Message, connErr.RetryAfterSeconds)
 	}
+}
+
+// dropUninitializedPause 在暂停期间用 /bootstrap 复核服务端状态：仍为 uninitialized 时
+// 删除按 invalid_password 登记的暂停（服务端没有 owner，密码错误无法成立）。
+// 该请求不带凭据、不计入登录失败次数；服务端已初始化或读取失败时保持暂停不变。
+func (e *Engine) dropUninitializedPause(ctx context.Context, serverURL string) {
+	pause := e.opts.Guard.Pause(serverURL)
+	if pause == nil || pause.Code != connection.CodeInvalidPassword {
+		return
+	}
+	state, err := e.opts.Client.BootstrapState(ctx, serverURL)
+	if err != nil || state != "uninitialized" {
+		return
+	}
+	e.opts.Guard.ClearUninitialized("server.uninitialized")
+	e.logger.Info("服务端尚未初始化，解除按密码错误登记的暂停", "source", "sync.login")
 }
 
 func authPauseError(pause *authguard.Pause, now time.Time) error {

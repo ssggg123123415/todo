@@ -316,6 +316,24 @@ func (g *Guard) Clear(reason string) {
 	}
 }
 
+// ClearUninitialized 只解除 invalid_password 暂停，用于“服务端未初始化”误判的纠正：
+// 服务端没有 owner 时 /auth/login 一律 401，据此登记的凭据错误不成立。
+// account_locked 与其他状态不受影响，真实密码错误的暂停仍需凭据更新或显式重试。
+func (g *Guard) ClearUninitialized(reason string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.loaded {
+		g.loadLocked()
+	}
+	if g.pause == nil || g.pause.Code != CodeInvalidPassword {
+		return
+	}
+	g.clearLocked(reason, "")
+}
+
 // loadLocked 需要持有 g.mu；进程启动后首次访问时恢复上次的暂停。
 func (g *Guard) loadLocked() {
 	g.loaded = true

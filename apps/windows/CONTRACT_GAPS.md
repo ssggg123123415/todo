@@ -116,6 +116,19 @@ D-7 §2.3 只定义 `lastError = {code, message, at}` 的结构，未给出 `cod
 - 失败项数取 `syncState.counts.failed` 单独展示；`pendingCount` 口径不变，仍为 `pending + conflict`，`failed` 不计入待同步数。
 - 重试成功（`sync.retry` 后推送成功）时 `counts.failed` 与 `lastError` 由壳层同步清除，设置页随 `sync.stateChanged` 自动刷新，无需重启。
 
+### CAP-GAP-12 未初始化错误码与认证暂停（GAP-06）
+
+服务端 `POST /auth/login` 在 owner 不存在（未初始化）时返回 `401`，响应码与真实密码错误相同。首启流程“先保存连接、后在初始化页完成 `/api/setup`”会先触发后台登录，旧实现按 `invalid_password` 登记暂停，初始化成功后不自动解除，界面长期显示“访问密码错误”。D-7 §2.14 只列出 `invalid_password` / `account_locked` 两个暂停码，未定义“未初始化”这一情形。客户端处理（**仅登记，不改冻结契约**）：
+
+- **错误码区分**：收到登录 `401` 后追加一次 `GET /bootstrap`（无凭据、不计入服务端失败次数）；`state=uninitialized` 时把错误归一为连接测试既有错误码 `server_uninitialized`，否则维持 `invalid_password`。`settings.testConnection`、`modules.*`、`capture.*` 与同步引擎 `sync.login` / `sync.refresh` 共用该判定。
+- **不登记暂停**：`server_uninitialized` 不属于 §2.14 的暂停错误码，不写入 `auth-pause.json`，也不产生 `authError`。真实密码错误（`bootstrap` 为 `unverified` / `verified`）仍按 §2.14 暂停，判定条件未放宽。
+- **关于 `state=unverified`**：该状态表示“已初始化但当前请求无有效会话”，真实密码错误同样会得到它，不能作为“未初始化”判据；客户端只用 `state=uninitialized` 判定，避免把真实密码错误一并放过。
+- **新增自动解除点**（§2.14 解除入口 ①–⑤ 之外的两条实现层补充，均只作用于 `invalid_password`，`account_locked` 不受影响）：
+  1. 暂停期间每个同步周期先 `GET /bootstrap` 复核，仍为 `uninitialized` 即解除——服务端没有 owner 时密码错误无法成立。该请求不带凭据，不产生 `/auth/login`。
+  2. Web UI 经壳层同源反代成功完成 `POST /api/setup`（`201`）后立即解除并唤醒同步；`/setup` 只在无 owner 时成功，因此此刻存在的 `invalid_password` 暂停同样不成立。
+- 普通同步唤醒（周期、`app.ready`、页面刷新）本身仍不解除暂停，与 §2.14 “不解除暂停”一致。
+- 上述两点解除入口与暂停期间新增的 `/bootstrap` 复核未被 §2.14 列明，属待追认的口径差异；如需并入契约，应由契约方发变更单，客户端再跟随。
+
 ## 三、实现说明（非缺口）
 
 - `settings.testConnection` 不写入设置；`setAutostart/setHotkey` 失败以结果对象返回，不抛 RPC 异常。

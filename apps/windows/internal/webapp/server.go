@@ -33,8 +33,14 @@ type Server struct {
 }
 
 // Start 在随机回环端口启动静态资源服务；apiTarget 返回服务端地址时同源反代 /api。
-func Start(basePath string, apiTarget ...func() string) (*Server, error) {
-	handler, normalized, err := NewHandler(basePath, apiTarget...)
+// onSetupSuccess 可选：Web UI 经同源反代成功完成 POST /api/setup（201）后回调，
+// 供壳层解除“服务端未初始化”期间误登记的认证暂停。
+func Start(basePath string, apiTarget func() string, onSetupSuccess ...func()) (*Server, error) {
+	var setupHook func()
+	if len(onSetupSuccess) > 0 {
+		setupHook = onSetupSuccess[0]
+	}
+	handler, normalized, err := newHandler(basePath, apiTarget, setupHook)
 	if err != nil {
 		return nil, err
 	}
@@ -63,6 +69,15 @@ func Start(basePath string, apiTarget ...func() string) (*Server, error) {
 // NewHandler 构造静态资源处理器，便于测试。
 // apiTarget 可选；返回非空服务端地址时，/api/* 同源反代到该地址（Web UI 直接复用 REST）。
 func NewHandler(basePath string, apiTarget ...func() string) (http.Handler, string, error) {
+	var target func() string
+	if len(apiTarget) > 0 {
+		target = apiTarget[0]
+	}
+	return newHandler(basePath, target, nil)
+}
+
+// newHandler 是 NewHandler / Start 的共同实现；onSetupSuccess 为可选的初始化完成回调。
+func newHandler(basePath string, apiTarget func() string, onSetupSuccess func()) (http.Handler, string, error) {
 	normalized, err := config.NormalizeBasePath(basePath)
 	if err != nil {
 		return nil, "", err
@@ -76,16 +91,13 @@ func NewHandler(basePath string, apiTarget ...func() string) (http.Handler, stri
 		return nil, "", fmt.Errorf("读取内嵌 index.html 失败：%w", err)
 	}
 
-	var target func() string
-	if len(apiTarget) > 0 {
-		target = apiTarget[0]
-	}
 	return &handler{
-		assets:    assets,
-		index:     index,
-		base:      normalized,
-		prefix:    normalized + "/",
-		apiTarget: target,
+		assets:         assets,
+		index:          index,
+		base:           normalized,
+		prefix:         normalized + "/",
+		apiTarget:      apiTarget,
+		onSetupSuccess: onSetupSuccess,
 	}, normalized, nil
 }
 
@@ -108,11 +120,12 @@ func (s *Server) Close(ctx context.Context) error {
 }
 
 type handler struct {
-	assets    fs.FS
-	index     []byte
-	base      string
-	prefix    string
-	apiTarget func() string
+	assets         fs.FS
+	index          []byte
+	base           string
+	prefix         string
+	apiTarget      func() string
+	onSetupSuccess func()
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -185,12 +198,20 @@ func (h *handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rest := strings.TrimPrefix(r.URL.Path, "/api")
+	// 初始化只可能在 owner 不存在时成功；此刻登记的密码错误暂停不成立，交给壳层解除。
+	setupRequest := h.onSetupSuccess != nil && r.Method == http.MethodPost && r.URL.Path == "/api/setup"
 	proxy := &httputil.ReverseProxy{
 		Director: func(request *http.Request) {
 			request.URL.Scheme = target.Scheme
 			request.URL.Host = target.Host
 			request.URL.Path = strings.TrimRight(target.Path, "/") + rest
 			request.Host = target.Host
+		},
+		ModifyResponse: func(response *http.Response) error {
+			if setupRequest && response.StatusCode == http.StatusCreated {
+				h.onSetupSuccess()
+			}
+			return nil
 		},
 		ErrorHandler: func(writer http.ResponseWriter, _ *http.Request, proxyErr error) {
 			writeProxyError(writer, http.StatusBadGateway, "服务暂不可达")
