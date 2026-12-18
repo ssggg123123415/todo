@@ -155,6 +155,47 @@ func TestFailedIgnoresNonAuthCodes(t *testing.T) {
 	}
 }
 
+// TestClearUninitializedOnlyDropsInvalidPassword 覆盖 GAP-06：未初始化的纠正只解除
+// invalid_password 误判，账号锁定等真实暂停保持不变。
+func TestClearUninitializedOnlyDropsInvalidPassword(t *testing.T) {
+	now := time.Date(2026, 12, 17, 23, 40, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "auth-pause.json")
+	store := NewFileStore(path)
+
+	guard := newGuardAt(t, store, fixedVersion("cred-v1"), &now)
+	guard.Failed(testURL, "sync.login", CodeInvalidPassword, "访问密码错误", 0)
+	guard.ClearUninitialized("server.initialized")
+	if pause := guard.Check(testURL, "sync.login"); pause != nil {
+		t.Fatalf("Check() after ClearUninitialized = %+v, want nil", pause)
+	}
+	if record, err := store.Load(); err != nil || record.Code != "" {
+		t.Fatalf("cleared pause record should be removed, got %+v (err %v)", record, err)
+	}
+
+	guard.Failed(testURL, "sync.login", CodeAccountLocked, "连续登录失败次数过多，请稍后再试", 60)
+	guard.ClearUninitialized("server.initialized")
+	pause := guard.Check(testURL, "sync.login")
+	if pause == nil || pause.Code != CodeAccountLocked {
+		t.Fatalf("account_locked must survive ClearUninitialized, got %+v", pause)
+	}
+}
+
+// TestClearUninitializedWithoutPauseIsNoop 保证无暂停时不会写入任何记录。
+func TestClearUninitializedWithoutPauseIsNoop(t *testing.T) {
+	now := time.Date(2026, 12, 17, 23, 40, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "auth-pause.json")
+	store := NewFileStore(path)
+
+	guard := newGuardAt(t, store, fixedVersion("cred-v1"), &now)
+	guard.ClearUninitialized("server.initialized")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("no pause record should be created, stat err = %v", err)
+	}
+	if pause := guard.Check(testURL, "sync.login"); pause != nil {
+		t.Fatalf("Check() = %+v, want nil", pause)
+	}
+}
+
 // TestInvalidPasswordPauseSurvivesRestart 模拟“错误凭据首次失败 → 退出 → 重启”。
 func TestInvalidPasswordPauseSurvivesRestart(t *testing.T) {
 	now := time.Date(2026, 12, 17, 23, 40, 0, 0, time.UTC)

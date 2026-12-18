@@ -269,7 +269,7 @@ func (c *Client) Test(ctx context.Context, rawURL, password string) (Result, err
 				result.State = "verified"
 			}
 		case http.StatusUnauthorized:
-			return result, &Error{Code: CodeInvalidPassword, Message: "访问密码错误"}
+			return result, c.loginRejected(ctx, serverURL)
 		case http.StatusLocked:
 			return result, &Error{Code: CodeAccountLocked, Message: "连续登录失败次数过多，请稍后再试", RetryAfterSeconds: retryAfterSeconds(headers)}
 		case http.StatusUpgradeRequired:
@@ -338,7 +338,7 @@ func (c *Client) authenticate(ctx context.Context, serverURL, password string) (
 	switch status {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
-		return "", &Error{Code: CodeInvalidPassword, Message: "访问密码错误"}
+		return "", c.loginRejected(ctx, serverURL)
 	case http.StatusLocked:
 		return "", &Error{Code: CodeAccountLocked, Message: "连续登录失败次数过多，请稍后再试", RetryAfterSeconds: retryAfterSeconds(headers)}
 	case http.StatusUpgradeRequired:
@@ -457,6 +457,46 @@ func moduleRequestError(status int, headers http.Header, body []byte, action str
 		}
 		return &Error{Code: CodeUnexpected, Message: message}
 	}
+}
+
+// loginRejected 把 /auth/login 的 401 细分为两种情形：
+// 服务端尚未初始化时没有 owner，密码无法判定为错误，按 server_uninitialized 返回；
+// 只有能确认服务端已初始化（或无法读取状态）时才按 invalid_password 处理。
+func (c *Client) loginRejected(ctx context.Context, serverURL string) *Error {
+	if state, err := c.bootstrapState(ctx, serverURL); err == nil && state == "uninitialized" {
+		return &Error{Code: CodeUninitialized, Message: "服务尚未初始化，请先在 Web 端完成初始化"}
+	}
+	return &Error{Code: CodeInvalidPassword, Message: "访问密码错误"}
+}
+
+// BootstrapState 读取 /bootstrap 的访问三态（uninitialized / unverified / verified），
+// 供后台同步在暂停期间判断服务端是否仍未初始化。
+func (c *Client) BootstrapState(ctx context.Context, rawURL string) (string, error) {
+	serverURL, err := NormalizeServerURL(rawURL)
+	if err != nil {
+		return "", err
+	}
+	return c.bootstrapState(ctx, serverURL)
+}
+
+// bootstrapState 请求 /bootstrap 并返回 state；非 200 或空状态视为读取失败。
+func (c *Client) bootstrapState(ctx context.Context, serverURL string) (string, error) {
+	var payload struct {
+		State string `json:"state"`
+	}
+	status, _, err := c.getJSON(ctx, endpoint(serverURL, "/bootstrap"), func(req *http.Request) {
+		req.Header.Set("X-Api-Version", c.apiVersion)
+	}, &payload)
+	if err != nil {
+		return "", unreachable(err)
+	}
+	if status != http.StatusOK {
+		return "", &Error{Code: CodeUnexpected, Message: fmt.Sprintf("读取服务状态失败（HTTP %d）", status)}
+	}
+	if strings.TrimSpace(payload.State) == "" {
+		return "", &Error{Code: CodeUnexpected, Message: "服务端返回的状态为空"}
+	}
+	return payload.State, nil
 }
 
 func endpoint(base, suffix string) string {

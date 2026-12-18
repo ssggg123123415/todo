@@ -185,7 +185,7 @@ func Run() error {
 	initialSettings := settings.Snapshot()
 	web, err := webapp.Start(initialSettings.BasePath, func() string {
 		return strings.TrimSpace(settings.Snapshot().ServerURL)
-	})
+	}, app.onServerInitialized)
 	if err != nil {
 		return err
 	}
@@ -908,6 +908,15 @@ func (a *App) wakeSync() {
 	}
 }
 
+// onServerInitialized 在 Web UI 经同源反代成功完成 /api/setup 后调用。
+// 服务端未初始化时 /auth/login 一律返回 401，首启流程里据此登记的 invalid_password 暂停
+// 并不成立；初始化成功后清除该暂停并立即触发一次同步，不需要用户再点「手动重试」。
+// 真实密码错误的暂停不在此列：初始化只会在没有 owner 时成功，两者不会同时成立。
+func (a *App) onServerInitialized() {
+	a.authGuard().ClearUninitialized("server.initialized")
+	a.wakeSync()
+}
+
 // authPauseFileName 保存后台认证暂停记录；只含随机凭据版本，不含密码或密码摘要。
 const authPauseFileName = "auth-pause.json"
 
@@ -1401,8 +1410,9 @@ func (a *App) parseCapture(ctx context.Context, text string) (capture.Result, er
 				"code", connErr.Code, "credential", "saved")
 			return local()
 		}
-		if connErr.Code == connection.CodeUnreachable {
-			a.logger.Warn("capture parse fallback to local", "err", err)
+		if connErr.Code == connection.CodeUnreachable || connErr.Code == connection.CodeUninitialized {
+			// 未初始化与不可达一样拿不到服务端解析：回落本地草稿，且不登记暂停。
+			a.logger.Warn("capture parse fallback to local", "code", connErr.Code, "err", err)
 			return local()
 		}
 		return capture.Result{}, err

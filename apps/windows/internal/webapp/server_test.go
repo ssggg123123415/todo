@@ -170,3 +170,78 @@ func TestAPIProxyWithoutTarget(t *testing.T) {
 		t.Fatalf("body = %s", rec.Body.String())
 	}
 }
+
+// TestSetupSuccessHook 覆盖 GAP-06：只有经同源反代成功完成 POST /api/setup（201）才回调，
+// 其余请求与失败响应不触发暂停解除。
+func TestSetupSuccessHook(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/setup" {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"tok"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	calls := 0
+	handler, _, err := newHandler("/app", func() string { return upstream.URL + "/api" }, func() { calls++ })
+	if err != nil {
+		t.Fatalf("newHandler() error = %v", err)
+	}
+
+	send := func(method, path string) int {
+		req := httptest.NewRequest(method, path, strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := send(http.MethodPost, "/api/setup"); code != http.StatusCreated {
+		t.Fatalf("POST /api/setup status = %d, want 201", code)
+	}
+	if calls != 1 {
+		t.Fatalf("hook calls = %d, want 1 after successful setup", calls)
+	}
+
+	// 其他接口即使 201 也不算初始化完成。
+	if code := send(http.MethodPost, "/api/tasks"); code != http.StatusOK {
+		t.Fatalf("POST /api/tasks status = %d", code)
+	}
+	if code := send(http.MethodGet, "/api/setup"); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/setup status = %d, want 405", code)
+	}
+	if calls != 1 {
+		t.Fatalf("hook calls = %d, want still 1", calls)
+	}
+}
+
+// TestSetupSuccessHookSkippedOnFailure 保证 /api/setup 未成功时不回调。
+func TestSetupSuccessHookSkippedOnFailure(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"ALREADY_INITIALIZED"}`))
+	}))
+	defer upstream.Close()
+
+	calls := 0
+	handler, _, err := newHandler("/app", func() string { return upstream.URL + "/api" }, func() { calls++ })
+	if err != nil {
+		t.Fatalf("newHandler() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+	if calls != 0 {
+		t.Fatalf("hook calls = %d, want 0 for a failed setup", calls)
+	}
+}
