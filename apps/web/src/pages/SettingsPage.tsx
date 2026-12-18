@@ -17,7 +17,8 @@ import { t, type MessageKey } from '../i18n/messages';
 import { useRouter } from '../router/RouterProvider';
 import { errorMessage } from '../utils/errorText';
 import { formatDateTime } from '../utils/format';
-import { moduleLabel, syncErrorLabel, syncLabel } from '../utils/labels';
+import { moduleLabel, syncErrorLabel, syncPauseReasonLabel, syncStatusLabel } from '../utils/labels';
+import { resolveSyncStatus } from '../utils/syncStatus';
 import { useAsync } from '../utils/useAsync';
 
 function isValidTimezone(timezone: string): boolean {
@@ -121,6 +122,7 @@ export function SettingsPage() {
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
     if (!syncState?.authError?.retryAt) return;
+    setClock(Date.now());
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [syncState?.authError?.retryAt]);
@@ -295,16 +297,9 @@ export function SettingsPage() {
   const failedCount = syncState?.counts?.failed ?? 0;
   const syncErrorText = syncState?.lastError ? syncErrorLabel(syncState.lastError) : null;
   // 后台认证暂停：凭据错误与账号锁定分开提示，锁定时给出可重试时间。
+  const syncDisplay = resolveSyncStatus(syncState, clock);
   const authError = syncState?.authError ?? null;
-  const authRetryAt = authError?.retryAt ? new Date(authError.retryAt).getTime() : 0;
-  const lockRemaining = authRetryAt > 0 ? Math.max(0, Math.ceil((authRetryAt - clock) / 1000)) : 0;
-  const authErrorText = authError
-    ? authError.code === 'account_locked'
-      ? authError.retryAt
-        ? t('settings.sync.authLocked').replace('{time}', formatDateTime(authError.retryAt))
-        : t('settings.sync.authLockedNoTime')
-      : t('settings.sync.authInvalidPassword')
-    : null;
+  const authErrorText = syncPauseReasonLabel(syncDisplay);
 
   return (
     <div className="page">
@@ -686,7 +681,7 @@ export function SettingsPage() {
               type="button"
               className="btn btn-ghost btn-sm"
               onClick={() => void retrySync()}
-              disabled={readOnly || !syncState || lockRemaining > 0}
+              disabled={readOnly || !syncState || syncDisplay.retryDisabled}
             >
               {t('settings.retrySync')}
             </button>
@@ -695,8 +690,10 @@ export function SettingsPage() {
           {syncState ? (
             <>
               <div className="kv">
-                <span className="kv-key">{t('settings.syncState')}</span>
-                <span className="kv-value">{syncLabel(syncState.state)}</span>
+                <span className="kv-key">
+                  {syncDisplay.paused ? t('settings.syncStatePaused') : t('settings.syncState')}
+                </span>
+                <span className="kv-value">{syncStatusLabel(syncDisplay)}</span>
                 <span className="kv-key">{t('settings.pendingCount')}</span>
                 <span className="kv-value">{syncState.pendingCount}</span>
                 <span className="kv-key">{t('settings.pullSeq')}</span>
@@ -713,13 +710,27 @@ export function SettingsPage() {
                   style={{ marginTop: 'var(--space-3)' }}
                 >
                   <div>{authErrorText}</div>
-                  {lockRemaining > 0 ? (
+                  {syncDisplay.remainingSeconds > 0 ? (
                     <div className="inline-note">
-                      {t('settings.connection.retryAfter').replace('{seconds}', String(lockRemaining))}
+                      {t('settings.connection.retryAfter').replace(
+                        '{seconds}',
+                        String(syncDisplay.remainingSeconds),
+                      )}
                     </div>
                   ) : null}
                   {authError?.code === 'account_locked' && authError.message ? (
                     <div className="inline-note">{authError.message}</div>
+                  ) : null}
+                  {syncDisplay.reason === 'invalid_password' && isDesktop ? (
+                    <div className="form-actions" style={{ marginTop: 'var(--space-2)' }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={scrollToConnection}
+                      >
+                        {t('settings.sync.authInvalidPasswordAction')}
+                      </button>
+                    </div>
                   ) : null}
                 </div>
               ) : null}
