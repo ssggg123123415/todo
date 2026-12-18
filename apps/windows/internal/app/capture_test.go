@@ -485,6 +485,63 @@ func TestCaptureCommitBlocksDisabledModule(t *testing.T) {
 	}
 }
 
+// TestSyncStateLastErrorCarriesAt 覆盖 D-7 §2.3：syncState.lastError 必须带 at。
+// 普通同步失败与认证暂停导致的失败项都落在同一条失败队列行路径上。
+func TestSyncStateLastErrorCarriesAt(t *testing.T) {
+	cases := []struct {
+		name    string
+		code    string
+		message string
+	}{
+		{name: "普通同步失败", code: "REJECTED", message: "服务端拒绝该操作"},
+		{name: "认证暂停导致的失败项", code: connection.CodeInvalidPassword, message: "访问密码不正确"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newCaptureTestApp(t)
+			ctx := context.Background()
+
+			if _, err := app.CaptureCommit(ctx, "买牛奶"); err != nil {
+				t.Fatalf("CaptureCommit() error = %v", err)
+			}
+			items, _, err := app.db.ListQueue(ctx, 10, 0)
+			if err != nil || len(items) != 1 {
+				t.Fatalf("ListQueue() = %d, err=%v", len(items), err)
+			}
+			before := time.Now().UTC()
+			if err := app.db.SetOperationState(ctx, items[0].ID, localdb.StateFailed, tc.code, tc.message, nil); err != nil {
+				t.Fatalf("SetOperationState() error = %v", err)
+			}
+
+			state, err := app.SyncState(ctx)
+			if err != nil {
+				t.Fatalf("SyncState() error = %v", err)
+			}
+			if state["state"] != "failed" {
+				t.Fatalf("state = %v, want failed", state["state"])
+			}
+			lastError, ok := state["lastError"].(map[string]any)
+			if !ok {
+				t.Fatalf("lastError = %#v, want object", state["lastError"])
+			}
+			if lastError["code"] != tc.code || lastError["message"] != tc.message {
+				t.Fatalf("lastError = %+v, want %s/%s", lastError, tc.code, tc.message)
+			}
+			at, ok := lastError["at"].(string)
+			if !ok || at == "" {
+				t.Fatalf("lastError.at = %#v, want ISO 8601 timestamp", lastError["at"])
+			}
+			parsed, err := time.Parse(time.RFC3339Nano, at)
+			if err != nil {
+				t.Fatalf("lastError.at = %q, want RFC3339: %v", at, err)
+			}
+			if parsed.Before(before.Add(-time.Minute)) || parsed.After(time.Now().UTC().Add(time.Minute)) {
+				t.Fatalf("lastError.at = %v, want the failure time around %v", parsed, before)
+			}
+		})
+	}
+}
+
 func TestRetryFailedResetsLocalQueue(t *testing.T) {
 	app := newCaptureTestApp(t)
 	ctx := context.Background()

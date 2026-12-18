@@ -692,6 +692,7 @@ func (a *App) SyncState(ctx context.Context) (map[string]any, error) {
 					lastError = map[string]any{
 						"code":    item.ErrorCode,
 						"message": item.ErrorMessage,
+						"at":      item.UpdatedAt.UTC().Format(time.RFC3339Nano),
 					}
 					break
 				}
