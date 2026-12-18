@@ -96,16 +96,32 @@ $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
 
 $buildTimeUtc = $buildStartedUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
 $buildTimeLocal = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
+$commit = ''
+try {
+    $commit = (& git -C $repoRoot rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0) { $commit = '' }
+} catch {
+    $commit = ''
+}
+$embedDir = Join-Path $windowsDir 'internal/webapp/dist'
+$embeddedAssets = @()
+if (Test-Path $embedDir) {
+    $embeddedAssets = @(Get-ChildItem $embedDir -Recurse -File | ForEach-Object {
+        $_.FullName.Substring($embedDir.Length).TrimStart([char[]]'\').Replace('\', '/')
+    } | Sort-Object)
+}
 $infoPath = Join-Path $distDir 'BUILD-INFO.txt'
 $infoLines = @(
     "version=$releaseVersion",
+    "commit=$commit",
     "built_at_utc=$buildTimeUtc",
     "built_at_local=$buildTimeLocal",
     "artifact=$zipName",
     "zip_bytes=$zipSize",
     "zip_sha256=$zipHash",
     "exe_bytes=$exeSize",
-    "exe_sha256=$exeHash"
+    "exe_sha256=$exeHash",
+    "embedded_assets=$($embeddedAssets -join ', ')"
 )
 [System.IO.File]::WriteAllLines($infoPath, $infoLines, (New-Object System.Text.UTF8Encoding($false)))
 

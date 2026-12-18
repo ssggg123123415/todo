@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"todo/windows/internal/authguard"
 	"todo/windows/internal/connection"
 	"todo/windows/internal/localdb"
 )
@@ -48,22 +51,43 @@ func (s *memTokenStore) Delete() error {
 }
 
 type fakeAPI struct {
-	mu          sync.Mutex
-	epoch       int64
-	loginCount  int
-	pushBatches []connection.SyncPushRequest
-	pullSince   []int64
-	pushFn      func(connection.SyncPushRequest) connection.SyncPushResponse
-	pullFn      func(int64) connection.SyncPullResponse
+	mu             sync.Mutex
+	epoch          int64
+	loginCount     int
+	loginStatus    int
+	acceptPassword string
+	pullUnauth     bool
+	pushUnauth     bool
+	pushBatches    []connection.SyncPushRequest
+	pullSince      []int64
+	pushFn         func(connection.SyncPushRequest) connection.SyncPushResponse
+	pullFn         func(int64) connection.SyncPullResponse
 }
 
 func (f *fakeAPI) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Password string `json:"password"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
 		f.mu.Lock()
 		f.loginCount++
+		status := f.loginStatus
+		accept := f.acceptPassword
 		f.mu.Unlock()
-		writeTestJSON(w, http.StatusOK, map[string]string{"token": testToken})
+		if accept != "" && payload.Password != accept {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"code": "UNAUTHORIZED", "message": "unauthorized"})
+			return
+		}
+		switch status {
+		case 0, http.StatusOK:
+			writeTestJSON(w, http.StatusOK, map[string]string{"token": testToken})
+		case http.StatusLocked:
+			writeTestJSON(w, http.StatusLocked, map[string]string{"code": "ACCOUNT_LOCKED", "message": "too many failed login attempts"})
+		default:
+			writeTestJSON(w, status, map[string]string{"code": "UNAUTHORIZED", "message": "unauthorized"})
+		}
 	})
 	mux.HandleFunc("/device", func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r) {
@@ -80,7 +104,7 @@ func (f *fakeAPI) handler() http.Handler {
 		writeTestJSON(w, http.StatusCreated, map[string]any{"id": "dev-1", "status": "active"})
 	})
 	mux.HandleFunc("/sync/push", func(w http.ResponseWriter, r *http.Request) {
-		if !authorized(r) {
+		if !authorized(r) || f.snapshotPushUnauth() {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"code": "UNAUTHORIZED", "message": "unauthorized"})
 			return
 		}
@@ -104,7 +128,7 @@ func (f *fakeAPI) handler() http.Handler {
 		writeTestJSON(w, http.StatusOK, response)
 	})
 	mux.HandleFunc("/sync/pull", func(w http.ResponseWriter, r *http.Request) {
-		if !authorized(r) {
+		if !authorized(r) || f.snapshotPullUnauth() {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"code": "UNAUTHORIZED", "message": "unauthorized"})
 			return
 		}
@@ -127,6 +151,24 @@ func (f *fakeAPI) handler() http.Handler {
 
 func authorized(r *http.Request) bool {
 	return r.Header.Get("Authorization") == "Bearer "+testToken
+}
+
+func (f *fakeAPI) snapshotPushUnauth() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pushUnauth
+}
+
+func (f *fakeAPI) snapshotPullUnauth() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pullUnauth
+}
+
+func (f *fakeAPI) loginHits() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.loginCount
 }
 
 func writeTestJSON(w http.ResponseWriter, status int, body any) {
@@ -498,3 +540,243 @@ func TestUnreachableServerMarksOffline(t *testing.T) {
 }
 
 func int64Ptr(value int64) *int64 { return &value }
+
+func newTestGuard() *authguard.Guard {
+	return authguard.New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, func() string {
+		return "test-credential"
+	})
+}
+
+func TestInvalidPasswordPausesAutomaticLogin(t *testing.T) {
+	api := &fakeAPI{loginStatus: http.StatusUnauthorized}
+	engine, _ := newTestEngine(t, api)
+	guard := newTestGuard()
+	engine.opts.Guard = guard
+	ctx := context.Background()
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should fail with wrong password")
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1 after first failure", hits)
+	}
+
+	// 普通同步唤醒（定时或业务写入触发）不得重置暂停，也不能再消耗服务端失败次数。
+	for i := 0; i < 3; i++ {
+		if err := engine.SyncNow(ctx); err == nil {
+			t.Fatalf("SyncNow() should keep returning the paused error")
+		}
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want still 1 while paused", hits)
+	}
+
+	status := engine.Status()
+	if status.Offline {
+		t.Fatalf("credential failure must not be reported as offline")
+	}
+	if status.AuthError == nil || status.AuthError.Code != authguard.CodeInvalidPassword {
+		t.Fatalf("status.AuthError = %+v, want invalid_password", status.AuthError)
+	}
+	if pause := guard.Pause(engine.opts.ServerURL()); pause == nil {
+		t.Fatalf("guard should hold a pause for the failed credential")
+	}
+}
+
+func TestPauseSurvivesBackgroundWakeLoop(t *testing.T) {
+	api := &fakeAPI{loginStatus: http.StatusUnauthorized}
+	engine, _ := newTestEngine(t, api)
+	engine.opts.Guard = newTestGuard()
+	engine.interval = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.Start(ctx)
+	t.Cleanup(engine.Stop)
+
+	time.Sleep(120 * time.Millisecond)
+	engine.Wake()
+	engine.Wake()
+	time.Sleep(80 * time.Millisecond)
+	engine.Stop()
+
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1 even after repeated background wakes", hits)
+	}
+}
+
+func TestCredentialUpdateResumesSync(t *testing.T) {
+	api := &fakeAPI{acceptPassword: "new-password-1234"}
+	engine, _ := newTestEngine(t, api)
+	credentialVersion := "credential-v1"
+	engine.opts.Guard = authguard.New(
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+		func() string { return credentialVersion },
+	)
+	password := "old-password-1234"
+	engine.opts.Password = func() (string, error) { return password, nil }
+	ctx := context.Background()
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should fail with the old password")
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1", hits)
+	}
+
+	// 保存凭据会轮换随机凭据版本；版本变化后旧暂停失效，后台恢复尝试。
+	password = "new-password-1234"
+	credentialVersion = "credential-v2"
+	if err := engine.SyncNow(ctx); err != nil {
+		t.Fatalf("SyncNow() error = %v, want recovery after credential update", err)
+	}
+	if hits := api.loginHits(); hits != 2 {
+		t.Fatalf("login requests = %d, want 2 (one retry after credential update)", hits)
+	}
+	if status := engine.Status(); status.AuthError != nil {
+		t.Fatalf("status.AuthError = %+v, want cleared", status.AuthError)
+	}
+	if pause := engine.opts.Guard.Pause(engine.opts.ServerURL()); pause != nil {
+		t.Fatalf("guard should be cleared after successful login, got %+v", pause)
+	}
+}
+
+func TestAccountLockedPausesWithRetryTime(t *testing.T) {
+	api := &fakeAPI{loginStatus: http.StatusLocked}
+	engine, _ := newTestEngine(t, api)
+	guard := newTestGuard()
+	engine.opts.Guard = guard
+	ctx := context.Background()
+
+	err := engine.SyncNow(ctx)
+	if connErr := connection.AsError(err); connErr.Code != connection.CodeAccountLocked {
+		t.Fatalf("SyncNow() error = %v, want account_locked", err)
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1", hits)
+	}
+
+	pause := guard.Pause(engine.opts.ServerURL())
+	if pause == nil || pause.Until.IsZero() {
+		t.Fatalf("pause = %+v, want account_locked with retry time", pause)
+	}
+	if wait := time.Until(pause.Until); wait < 14*time.Minute || wait > 16*time.Minute {
+		t.Fatalf("pause wait = %v, want about 15 minutes", wait)
+	}
+
+	status := engine.Status()
+	if status.AuthError == nil || status.AuthError.Code != authguard.CodeAccountLocked {
+		t.Fatalf("status.AuthError = %+v, want account_locked", status.AuthError)
+	}
+	if status.AuthError.RetryAt == "" {
+		t.Fatalf("status.AuthError.RetryAt should carry the retry time")
+	}
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should stay paused during the lock window")
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want still 1 during lock window", hits)
+	}
+}
+
+func TestPullRefreshFailurePausesLogin(t *testing.T) {
+	api := &fakeAPI{pullUnauth: true, loginStatus: http.StatusUnauthorized}
+	store := &memTokenStore{}
+	if err := store.Save(testToken); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	engine, _ := newTestEngine(t, api)
+	engine.opts.TokenStore = store
+	guard := newTestGuard()
+	engine.opts.Guard = guard
+	ctx := context.Background()
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should fail when session refresh is rejected")
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1 refresh attempt", hits)
+	}
+	pause := guard.Pause(engine.opts.ServerURL())
+	if pause == nil || pause.Source != "sync.refresh" {
+		t.Fatalf("pause = %+v, want source sync.refresh", pause)
+	}
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should keep failing while paused")
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want still 1 after pull-refresh pause", hits)
+	}
+}
+
+func TestPushRefreshFailurePausesLogin(t *testing.T) {
+	api := &fakeAPI{pushUnauth: true, loginStatus: http.StatusUnauthorized}
+	store := &memTokenStore{}
+	if err := store.Save(testToken); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	engine, db := newTestEngine(t, api)
+	engine.opts.TokenStore = store
+	guard := newTestGuard()
+	engine.opts.Guard = guard
+	ctx := context.Background()
+	enqueueCreate(t, db, "op-1", "tmp_abc", "任务")
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should fail when push session refresh is rejected")
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want 1 refresh attempt", hits)
+	}
+	if pause := guard.Pause(engine.opts.ServerURL()); pause == nil {
+		t.Fatalf("guard should pause after push refresh failure")
+	}
+
+	if err := engine.SyncNow(ctx); err == nil {
+		t.Fatalf("SyncNow() should keep failing while paused")
+	}
+	if hits := api.loginHits(); hits != 1 {
+		t.Fatalf("login requests = %d, want still 1 after push-refresh pause", hits)
+	}
+	if count, _ := db.PendingCount(ctx); count != 1 {
+		t.Fatalf("pending queue = %d, want 1 (queue must be preserved)", count)
+	}
+}
+
+func TestNetworkFailureDoesNotPauseAuthentication(t *testing.T) {
+	db, err := localdb.Open(filepath.Join(t.TempDir(), "local.db"))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	server := httptest.NewServer(http.NotFoundHandler())
+	url := server.URL
+	server.Close()
+
+	guard := newTestGuard()
+	engine := New(Options{
+		DB:         db,
+		Client:     connection.New(),
+		ServerURL:  func() string { return url },
+		Password:   func() (string, error) { return "password1234", nil },
+		DeviceKey:  "device-key-1",
+		DeviceName: "测试设备",
+		TokenStore: &memTokenStore{},
+		Location:   time.UTC,
+		Guard:      guard,
+	})
+	if err := engine.SyncNow(context.Background()); err == nil {
+		t.Fatalf("SyncNow() should fail when server is unreachable")
+	}
+	status := engine.Status()
+	if !status.Offline || status.AuthError != nil {
+		t.Fatalf("status = %+v, want offline without auth pause", status)
+	}
+	if pause := guard.Pause(url); pause != nil {
+		t.Fatalf("network failure must not pause authentication, got %+v", pause)
+	}
+}
