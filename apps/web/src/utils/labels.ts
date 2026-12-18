@@ -12,6 +12,8 @@ import type {
   TaskStatus,
 } from '../api/types';
 import { t, type MessageKey } from '../i18n/messages';
+import { formatDateTime } from './format';
+import type { SyncPauseReason, SyncStatusDisplay } from './syncStatus';
 
 const MODULE_KEYS: Record<ModuleName, MessageKey> = {
   tasks: 'settings.module.tasks',
@@ -99,6 +101,32 @@ export function taskStatusLabel(status: TaskStatus): string {
 
 export function syncLabel(state: string): string {
   return t(SYNC_KEYS[state] ?? 'sync.failed');
+}
+
+/** D-7 §2.14：暂停期间状态区与徽标不得只显示六态里的「已同步」。 */
+const SYNC_PAUSE_KEYS: Record<SyncPauseReason, MessageKey> = {
+  invalid_password: 'sync.paused.invalidPassword',
+  account_locked: 'sync.paused.accountLocked',
+  other: 'sync.paused.other',
+};
+
+export function syncStatusLabel(display: SyncStatusDisplay): string {
+  if (!display.paused) return syncLabel(display.state);
+  return t(SYNC_PAUSE_KEYS[display.reason ?? 'other']);
+}
+
+/** 暂停原因横幅：凭据错误引导更新访问密码，账号锁定给出可重试时间。 */
+export function syncPauseReasonLabel(display: SyncStatusDisplay): string | null {
+  if (!display.paused) return null;
+  if (display.reason === 'account_locked') {
+    return display.retryAt
+      ? t('settings.sync.authLocked').replace('{time}', formatDateTime(display.retryAt))
+      : t('settings.sync.authLockedNoTime');
+  }
+  if (display.reason === 'invalid_password') {
+    return t('settings.sync.authInvalidPassword');
+  }
+  return t('settings.sync.authPausedUnknown');
 }
 
 /** D-4 §五 错误到状态映射的原因码；未知码回落壳层 message。 */

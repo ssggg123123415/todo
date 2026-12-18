@@ -806,7 +806,8 @@ ul {
 }
 
 .sync-dot-offline,
-.sync-dot-pending {
+.sync-dot-pending,
+.sync-dot-paused {
   background: var(--color-warning);
 }
 
