@@ -64,7 +64,9 @@ func (s *Store) GetDeviceByID(ctx context.Context, id string) (Device, error) {
 	return item, nil
 }
 
-// BindDevice 占用唯一激活槽并将会话关联到新设备；已有激活或待解绑设备时返回 ErrDeviceAlreadyBound。
+// BindDevice 占用唯一激活槽并将会话关联到设备。
+// 槽位被同一 device_key_hash 占用时视为同一设备重新绑定：复用原绑定行并把当前会话关联过去，
+// 不新建、不改动绑定状态与解绑流程；被另一把设备密钥占用时返回 ErrDeviceAlreadyBound。
 func (s *Store) BindDevice(ctx context.Context, sessionID, deviceKeyHash, displayName string, now time.Time) (Device, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -72,51 +74,60 @@ func (s *Store) BindDevice(ctx context.Context, sessionID, deviceKeyHash, displa
 	}
 	defer tx.Rollback()
 
-	var existing int
-	if err := tx.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM device_binding WHERE active_slot = 1").Scan(&existing); err != nil {
-		return Device{}, fmt.Errorf("count active device: %w", err)
-	}
-	if existing > 0 {
-		return Device{}, ErrDeviceAlreadyBound
-	}
-
-	// 已解绑的历史绑定（密码重置或显式解绑）允许同一设备密钥重新占用激活槽：
-	// 复用原绑定行，保留设备历史并避开 device_key_hash 的唯一约束。
-	// 不同设备密钥在槽位空闲时仍会新建绑定，不会自动顶掉当前激活设备。
 	timestamp := storeTime(now)
 	var id string
+	var occupyingHash string
 	err = tx.QueryRowContext(ctx,
-		"SELECT id FROM device_binding WHERE device_key_hash = ? AND status = 'unbound'",
-		deviceKeyHash).Scan(&id)
+		"SELECT id, device_key_hash FROM device_binding WHERE active_slot = 1").
+		Scan(&id, &occupyingHash)
 	switch {
+	case err == nil:
+		// 槽位已被占用：只有同一设备密钥可幂等重绑（GAP-03），单设备约束不放宽。
+		if occupyingHash != deviceKeyHash {
+			return Device{}, ErrDeviceAlreadyBound
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE device_binding SET display_name = ? WHERE id = ?", displayName, id); err != nil {
+			return Device{}, fmt.Errorf("refresh device binding: %w", err)
+		}
 	case errors.Is(err, sql.ErrNoRows):
-		id, err = newID()
-		if err != nil {
-			return Device{}, err
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO device_binding (id, device_key_hash, display_name, platform, status, active_slot, bound_at)
-			 VALUES (?, ?, ?, 'windows', 'active', 1, ?)`,
-			id, deviceKeyHash, displayName, timestamp); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-				return Device{}, ErrDeviceAlreadyBound
+		// 已解绑的历史绑定（密码重置或显式解绑）允许同一设备密钥重新占用激活槽：
+		// 复用原绑定行，保留设备历史并避开 device_key_hash 的唯一约束。
+		// 不同设备密钥在槽位空闲时仍会新建绑定，不会自动顶掉当前激活设备。
+		err = tx.QueryRowContext(ctx,
+			"SELECT id FROM device_binding WHERE device_key_hash = ? AND status = 'unbound'",
+			deviceKeyHash).Scan(&id)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			id, err = newID()
+			if err != nil {
+				return Device{}, err
 			}
-			return Device{}, fmt.Errorf("insert device: %w", err)
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO device_binding (id, device_key_hash, display_name, platform, status, active_slot, bound_at)
+				 VALUES (?, ?, ?, 'windows', 'active', 1, ?)`,
+				id, deviceKeyHash, displayName, timestamp); err != nil {
+				if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+					return Device{}, ErrDeviceAlreadyBound
+				}
+				return Device{}, fmt.Errorf("insert device: %w", err)
+			}
+		case err != nil:
+			return Device{}, fmt.Errorf("look up device binding: %w", err)
+		default:
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE device_binding
+				 SET display_name = ?, platform = 'windows', status = 'active', active_slot = 1,
+				     bound_at = ?, unbind_requested_at = NULL, unbound_at = NULL, release_reason = NULL
+				 WHERE id = ?`, displayName, timestamp, id); err != nil {
+				if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+					return Device{}, ErrDeviceAlreadyBound
+				}
+				return Device{}, fmt.Errorf("reactivate device: %w", err)
+			}
 		}
-	case err != nil:
-		return Device{}, fmt.Errorf("look up device binding: %w", err)
 	default:
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE device_binding
-			 SET display_name = ?, platform = 'windows', status = 'active', active_slot = 1,
-			     bound_at = ?, unbind_requested_at = NULL, unbound_at = NULL, release_reason = NULL
-			 WHERE id = ?`, displayName, timestamp, id); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-				return Device{}, ErrDeviceAlreadyBound
-			}
-			return Device{}, fmt.Errorf("reactivate device: %w", err)
-		}
+		return Device{}, fmt.Errorf("look up active device: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE session SET device_id = ? WHERE id = ?", id, sessionID); err != nil {
