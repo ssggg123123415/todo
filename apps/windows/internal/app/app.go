@@ -21,6 +21,7 @@ import (
 
 	"github.com/jchv/go-webview2/webviewloader"
 
+	"todo/windows/internal/authguard"
 	"todo/windows/internal/autostart"
 	"todo/windows/internal/bridge"
 	"todo/windows/internal/capture"
@@ -71,6 +72,9 @@ type App struct {
 	notificationMu sync.Mutex
 	reminderRoute  string
 	engine         *syncengine.Engine
+
+	authMu sync.Mutex
+	auth   *authguard.Guard
 
 	modulesMu    sync.Mutex
 	modulesCache map[string]connection.ModuleSetting
@@ -147,6 +151,11 @@ func Run() error {
 	app.applyAutostartOnStartup()
 	app.loadModulesFromDB()
 
+	// 认证暂停由同步引擎与各后台入口共用，避免错误凭据反复消耗服务端失败次数。
+	// 暂停记录按“服务地址 + 凭据版本”持久化，重启后同一凭据继续生效。
+	authGate := newAuthGuard(dataDir, logger)
+	app.auth = authGate
+
 	// 同步引擎是唯一维护 offline 与六态连通性的组件；连接测试不再推断离线。
 	app.engine = syncengine.New(syncengine.Options{
 		DB:         db,
@@ -158,6 +167,7 @@ func Run() error {
 		TokenStore: deviceTokenStore{dir: dataDir},
 		Logger:     logger,
 		Location:   app.captureLocation(),
+		Guard:      authGate,
 		OnChange: func(syncengine.Status) {
 			app.loadModulesFromDB()
 			app.refreshSyncStatus()
@@ -700,10 +710,40 @@ func (a *App) SyncState(ctx context.Context) (map[string]any, error) {
 		"counts":       counts,
 		"conflict":     conflict,
 		"lastError":    lastError,
+		"authError":    a.authErrorState(),
 		"pullSeq":      meta.PullSeq,
 		"epoch":        meta.Epoch,
 		"lastSyncedAt": lastSyncedAt,
 	}, nil
+}
+
+// authErrorState 把后台认证暂停汇总给界面：区分凭据错误、账号锁定与网络故障。
+func (a *App) authErrorState() any {
+	if a.engine == nil {
+		return nil
+	}
+	authErr := a.engine.Status().AuthError
+	if authErr == nil {
+		return nil
+	}
+	payload := map[string]any{
+		"code":              authErr.Code,
+		"message":           authErr.Message,
+		"source":            authErr.Source,
+		"retryAt":           nil,
+		"retryAfterSeconds": 0,
+	}
+	if authErr.RetryAt != "" {
+		payload["retryAt"] = authErr.RetryAt
+		if retryAt, err := time.Parse(time.RFC3339, authErr.RetryAt); err == nil {
+			remaining := int(time.Until(retryAt).Seconds())
+			if remaining < 0 {
+				remaining = 0
+			}
+			payload["retryAfterSeconds"] = remaining
+		}
+	}
+	return payload
 }
 
 func (a *App) Queue(ctx context.Context, limit, offset int) (map[string]any, error) {
@@ -829,6 +869,8 @@ func (a *App) SaveConnection(serverURL, password string) error {
 	if err := a.settings.SetConnection(normalized); err != nil {
 		return &bridge.Error{Code: "settings_error", Message: "保存服务地址失败", Err: err}
 	}
+	// 凭据更新是恢复自动登录的明确入口，清除旧凭据版本的暂停。
+	a.authGuard().Clear("credential.updated")
 	a.wakeSync()
 	return nil
 }
@@ -838,9 +880,88 @@ func (a *App) isOffline() bool {
 	return a.engine != nil && a.engine.Offline()
 }
 
+// authPausedCode 返回当前后台认证暂停的错误码；无暂停时为空。
+// 优先读取持久化闸门，保证重启后引擎尚未同步时也能识别沿用中的暂停。
+func (a *App) authPausedCode() string {
+	serverURL := ""
+	if a.settings != nil {
+		serverURL = strings.TrimSpace(a.settings.Snapshot().ServerURL)
+	}
+	if serverURL != "" {
+		if pause := a.authPause(serverURL, "status.read"); pause != nil {
+			return pause.Code
+		}
+	}
+	if a.engine == nil {
+		return ""
+	}
+	if authErr := a.engine.Status().AuthError; authErr != nil {
+		return authErr.Code
+	}
+	return ""
+}
+
 func (a *App) wakeSync() {
 	if a.engine != nil {
 		a.engine.Wake()
+	}
+}
+
+// authPauseFileName 保存后台认证暂停记录；只含随机凭据版本，不含密码或密码摘要。
+const authPauseFileName = "auth-pause.json"
+
+// newAuthGuard 组装带持久化暂停的后台认证闸门。
+func newAuthGuard(dataDir string, logger *slog.Logger) *authguard.Guard {
+	return authguard.New(
+		logger,
+		authguard.NewFileStore(filepath.Join(dataDir, authPauseFileName)),
+		func() string { return credentials.Version(dataDir) },
+	)
+}
+
+// authGuard 返回进程内唯一的认证闸门；测试构造的 App 没有预置实例时按需创建。
+func (a *App) authGuard() *authguard.Guard {
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
+	if a.auth == nil {
+		a.auth = newAuthGuard(a.dataDir, a.logger)
+	}
+	return a.auth
+}
+
+// authPause 返回使用已保存凭据的后台认证暂停；nil 表示可以继续发起认证。
+func (a *App) authPause(serverURL, source string) *authguard.Pause {
+	return a.authGuard().Check(serverURL, source)
+}
+
+// recordAuthFailure 只在凭据错误或账号锁定时暂停该凭据版本的自动登录，并返回新的暂停状态。
+func (a *App) recordAuthFailure(serverURL, source string, connErr *connection.Error) *authguard.Pause {
+	if connErr == nil || !isAuthFailureCode(connErr.Code) {
+		return nil
+	}
+	guard := a.authGuard()
+	guard.Failed(serverURL, source, connErr.Code, connErr.Message, connErr.RetryAfterSeconds)
+	return guard.Pause(serverURL)
+}
+
+// recordAuthSuccess 在凭据可用时解除暂停，让后台同步恢复正常。
+func (a *App) recordAuthSuccess(serverURL, source string) {
+	a.authGuard().Succeeded(serverURL, source)
+}
+
+func isAuthFailureCode(code string) bool {
+	return code == connection.CodeInvalidPassword || code == connection.CodeAccountLocked
+}
+
+// authPauseError 把暂停状态转成连接错误，供连接测试与后台入口复用同一套提示与重试时间。
+func authPauseError(pause *authguard.Pause, now time.Time) *connection.Error {
+	if pause == nil {
+		return nil
+	}
+	return &connection.Error{
+		Code:              pause.Code,
+		Message:           pause.Message,
+		RetryAfterSeconds: pause.RetryAfter(now),
 	}
 }
 
@@ -876,21 +997,40 @@ func (a *App) loadDeviceKey() string {
 }
 
 func (a *App) TestConnection(ctx context.Context, serverURL, password string) (any, error) {
+	usingSaved := false
 	if password == "" {
 		stored, err := credentials.Load(a.dataDir)
 		switch {
 		case err == nil:
 			// 用户留空表示沿用已保存密码（设置页占位文案同义）。
 			password = stored
+			usingSaved = true
 		case !errors.Is(err, credentials.ErrNotFound):
 			return nil, &bridge.Error{Code: "credential_error", Message: "读取已保存密码失败", Err: err}
 		}
 		// 无已保存密码时不要求输入：D-7 §2.7 约束 1 允许只验证连通、版本与初始化状态。
 	}
 
+	// 已保存凭据处于暂停时直接返回暂停状态，不叠加登录请求。
+	if usingSaved {
+		if pause := a.authPause(serverURL, "settings.test"); pause != nil {
+			return nil, authPauseError(pause, time.Now())
+		}
+	}
+
 	result, err := a.conn.Test(ctx, serverURL, password)
 	if err != nil {
+		if usingSaved {
+			if pause := a.recordAuthFailure(serverURL, "settings.test", connection.AsError(err)); pause != nil {
+				return result, authPauseError(pause, time.Now())
+			}
+		}
 		return result, err
+	}
+	if usingSaved {
+		a.recordAuthSuccess(serverURL, "settings.test")
+		// 手动验证通过即视为用户明确恢复，后台同步立即重试一次。
+		a.wakeSync()
 	}
 	// D-7 §2.7：连接测试不写入任何设置；时区缓存由后续 /bootstrap 负责。
 	// 离线状态只由同步引擎驱动，连接测试不参与推断。
@@ -908,11 +1048,23 @@ func (a *App) Modules(ctx context.Context) (any, error) {
 	if reason == "" && a.isOffline() {
 		reason = "offline"
 	}
+	pauseMessage := ""
+	if reason == "" {
+		// 模块列表会用保存的凭据登录；暂停期间不得再消耗服务端失败次数。
+		if pause := a.authPause(serverURL, "modules.list"); pause != nil {
+			reason = pause.Code
+			pauseMessage = pause.Message
+		}
+	}
 	if reason != "" {
+		message := moduleReasonText(reason)
+		if pauseMessage != "" {
+			message = pauseMessage
+		}
 		return map[string]any{
 			"available": false,
 			"reason":    reason,
-			"message":   moduleReasonText(reason),
+			"message":   message,
 			"items":     items,
 		}, nil
 	}
@@ -920,6 +1072,7 @@ func (a *App) Modules(ctx context.Context) (any, error) {
 	listed, err := a.conn.ListModules(ctx, serverURL, password)
 	if err != nil {
 		connErr := connection.AsError(err)
+		a.recordAuthFailure(serverURL, "modules.list", connErr)
 		return map[string]any{
 			"available": false,
 			"reason":    connErr.Code,
@@ -927,6 +1080,7 @@ func (a *App) Modules(ctx context.Context) (any, error) {
 			"items":     items,
 		}, nil
 	}
+	a.recordAuthSuccess(serverURL, "modules.list")
 	a.storeModules(listed)
 	return map[string]any{"available": true, "items": a.moduleItems()}, nil
 }
@@ -965,11 +1119,22 @@ func (a *App) SetModuleEnabled(ctx context.Context, module string, enabled bool,
 	if reason == "" && a.isOffline() {
 		reason = "offline"
 	}
+	pauseMessage := ""
+	if reason == "" {
+		if pause := a.authPause(serverURL, "modules.set"); pause != nil {
+			reason = pause.Code
+			pauseMessage = pause.Message
+		}
+	}
 	if reason != "" {
+		message := moduleReasonText(reason)
+		if pauseMessage != "" {
+			message = pauseMessage
+		}
 		return map[string]any{
 			"applied": false,
 			"reason":  reason,
-			"message": moduleReasonText(reason),
+			"message": message,
 			"items":   a.moduleItems(),
 		}, nil
 	}
@@ -977,6 +1142,7 @@ func (a *App) SetModuleEnabled(ctx context.Context, module string, enabled bool,
 	setting, err := a.conn.UpdateModule(ctx, serverURL, password, module, enabled)
 	if err != nil {
 		connErr := connection.AsError(err)
+		a.recordAuthFailure(serverURL, "modules.set", connErr)
 		return map[string]any{
 			"applied": false,
 			"reason":  connErr.Code,
@@ -984,7 +1150,7 @@ func (a *App) SetModuleEnabled(ctx context.Context, module string, enabled bool,
 			"items":   a.moduleItems(),
 		}, nil
 	}
-
+	a.recordAuthSuccess(serverURL, "modules.set")
 	a.storeModules([]connection.ModuleSetting{setting})
 	return map[string]any{"applied": true, "items": a.moduleItems()}, nil
 }
@@ -1089,6 +1255,10 @@ func moduleReasonText(reason string) string {
 		return "当前离线，不能修改模块开关"
 	case connection.CodeUnreachable:
 		return "服务不可达，离线状态下不能修改模块开关"
+	case connection.CodeInvalidPassword:
+		return "访问密码错误，后台已暂停自动认证；请先更新访问密码"
+	case connection.CodeAccountLocked:
+		return "账号已锁定，后台已暂停自动认证；请稍后重试"
 	default:
 		return "模块开关暂不可用"
 	}
@@ -1162,6 +1332,11 @@ func (a *App) RetryFailed(ctx context.Context) (int, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
+	// 用户明确点“手动重试”才允许对同一凭据重新认证一次；
+	// 账号锁定期间仍按服务端等待时间处理，避免重试把可重试时间越推越远。
+	if a.authPausedCode() != connection.CodeAccountLocked {
+		a.authGuard().Clear("user.retry")
+	}
 	a.refreshSyncStatus()
 	a.wakeSync()
 	return count, false, nil
@@ -1209,15 +1384,29 @@ func (a *App) parseCapture(ctx context.Context, text string) (capture.Result, er
 	if err != nil {
 		return local()
 	}
+	// 凭据已暂停时不再自动登录，直接回落本地解析，保证捕获仍可用。
+	if pause := a.authPause(serverURL, "capture.parse"); pause != nil {
+		a.logger.Info("capture parse falls back to local: auth paused",
+			"code", pause.Code, "source", pause.Source)
+		return local()
+	}
 
 	parsed, err := a.conn.ParseCapture(ctx, serverURL, password, text)
 	if err != nil {
-		if connection.AsError(err).Code == connection.CodeUnreachable {
+		connErr := connection.AsError(err)
+		if isAuthFailureCode(connErr.Code) {
+			a.recordAuthFailure(serverURL, "capture.parse", connErr)
+			a.logger.Warn("capture parse paused after auth failure",
+				"code", connErr.Code, "credential", "saved")
+			return local()
+		}
+		if connErr.Code == connection.CodeUnreachable {
 			a.logger.Warn("capture parse fallback to local", "err", err)
 			return local()
 		}
 		return capture.Result{}, err
 	}
+	a.recordAuthSuccess(serverURL, "capture.parse")
 	return mapServerCapture(parsed)
 }
 
@@ -1342,11 +1531,19 @@ func (a *App) lookupProjectID(ctx context.Context, name, workspaceID string) str
 	if err != nil {
 		return ""
 	}
+	// 项目查询同样会登录；暂停期间直接返回空，不追加认证请求。
+	if pause := a.authPause(serverURL, "capture.lookupProject"); pause != nil {
+		a.logger.Info("project lookup skipped: auth paused", "code", pause.Code)
+		return ""
+	}
 	projects, err := a.conn.ListProjects(ctx, serverURL, password, workspaceID)
 	if err != nil {
+		connErr := connection.AsError(err)
+		a.recordAuthFailure(serverURL, "capture.lookupProject", connErr)
 		a.logger.Warn("lookup project failed", "err", err)
 		return ""
 	}
+	a.recordAuthSuccess(serverURL, "capture.lookupProject")
 	matched := ""
 	for _, project := range projects {
 		if project.DeletedAt != nil {
@@ -2027,6 +2224,10 @@ func (a *App) refreshSyncStatus() {
 		text = "有冲突待处理"
 	case stats.ByState[localdb.StateFailed] > 0:
 		text = "同步失败"
+	case a.authPausedCode() == connection.CodeAccountLocked:
+		text = "账号已锁定"
+	case a.authPausedCode() == connection.CodeInvalidPassword:
+		text = "访问密码错误"
 	case a.isOffline():
 		text = "离线"
 	case stats.Total > 0:

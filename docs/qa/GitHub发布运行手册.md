@@ -6,7 +6,7 @@
 | 适用范围 | **仅 GitHub 发布**：tag、release、产物、README 复现、升级与回滚演练 |
 | 明确不含 | 服务器部署、域名、HTTPS、容器编排；Docker Compose 仅为可选本地运行方式，不纳入门禁 |
 | 执行角色 | QA/发布 Agent 执行并记录；构建失败退回对应开发角色 |
-| 当前状态 | **未执行**；本手册为 R4 的可操作步骤，不含任何发布结果 |
+| 当前状态 | **已执行**：v1.0.6 于 2026-12-16 发布（tag `v1.0.6`，commit `38d6194`）；PW-04 干净机器首验未执行 |
 
 ## 一、版本与命名规则
 
@@ -24,8 +24,8 @@
 | 组件 | 文件 | 内容 | 构建方式 |
 |---|---|---|---|
 | 服务端（Windows） | `todo-api_1.0.2_windows_amd64.zip` | `todo-api.exe` + `db/` + `openapi/` + `启动说明.txt`（模板：`docs/qa/templates/启动说明.txt`） | `go build -trimpath -ldflags "-X main.Version=<版本>" -o todo-api.exe .`（`services/api`） |
-| 服务端（Linux） | `todo-api_1.0.2_linux_amd64.tar.gz` | `todo-api` + `db/` + `openapi/` | `GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.Version=<版本>"` |
-| Web | `todo-web_1.0.2.zip` | `index.html` + `assets/`（平铺在 zip 根，不含 `dist/` 层） | `npm ci && npm run build`（`apps/web`） |
+| 服务端（Linux） | `todo-api_1.0.2_linux_amd64.tar.gz` | `todo-api` + `db/` + `openapi/`（**不放**独立说明文件，启动说明见下文「Linux 包启动说明」） | `GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.Version=<版本>" -o todo-api .`（`services/api`） |
+| Web | `todo-web_1.0.2.zip` | `index.html` + `assets/`（平铺在 zip 根，不含 `dist/` 层） | `npm run build`（`apps/web`，即 `tsc --noEmit && vite build`）；是否先跑 `npm ci` 见下文「Web 构建口径」 |
 | Windows 客户端 | `todo-windows_1.0.2_win-x64.zip`（首版只发 zip 便携包，不做安装器） | `todo-windows.exe` + `README.txt` + `SHA256SUMS`，三者平铺在 zip 根目录 | 先跑 `build-embedded-web.ps1`，再 `go build -trimpath -ldflags "-H windowsgui -s -w -X todo/windows/internal/version.Version=<版本>"`，最后打包 |
 | 校验 | `SHA256SUMS` | 上述全部 | `Get-FileHash` / `sha256sum` |
 
@@ -36,11 +36,60 @@
 - Windows 包内必须平铺 `todo-windows.exe`、`README.txt`、`SHA256SUMS`；`README.txt` 至少写明连接地址、首次初始化、WebView2 依赖与退出方式。
 - Web zip 采用**平铺布局**：`index.html` 与 `assets/` 直接位于 zip 根，不含构建目录 `dist/` 这一层；与客户端内嵌结构一致，解压即部署。
 
-**已交付产物（2026-11-29，1.0.2，实测值）**
+**产物落位（v1.0.6 起统一）**
+
+- 四个产物、`SHA256SUMS` 与各产物 `BUILD-INFO` 统一落位仓库根 `release\<版本>\`（如 `release\v1.0.6\`）；`release/` 已在 `.gitignore` 中，不进仓库，随 release 单独上传。
+- `apps/windows/dist/`、`apps/web/dist/`、`apps/windows/internal/webapp/dist/` 只作构建暂存，不作为发布落位；发布前拷入 `release\<版本>\`，哈希一律对 `release\<版本>\` 内文件复算。
+
+**BUILD-INFO 落位**
+
+- 每产物一份 `BUILD-INFO-<产物基名>.txt`（如 `BUILD-INFO-todo-api_linux.txt`），放在 `release\<版本>\` 内、与被记录产物**同级包外**，**不得放进 zip / tar.gz**。
+- 内容至少含：`version`、`commit`、`artifact`、`artifact_bytes`、`artifact_sha256`、`built_at_utc`、`built_at_local`、`binary`、`binary_bytes`、`binary_sha256`、`build_command`、`contents`。
+- 与「Windows 客户端包内仅 `todo-windows.exe` / `README.txt` / `SHA256SUMS`」的共存方式：包内 `SHA256SUMS` 只覆盖包内文件（解压后可自证文件未损坏），包外 `BUILD-INFO` 记录**产物级**（zip / tar.gz）哈希与构建来源（自证产物出自哪次构建）。两者层级不同、互不替代；不得因增加 BUILD-INFO 让客户端包多出第四个文件。
+
+**Web 构建口径（沿用已有 `node_modules` 还是严格 `npm ci`）**
+
+- 构建命令：在 `apps/web` 执行 `npm run build`，实际为 `tsc --noEmit && vite build`；`apps/windows/scripts/build-embedded-web.ps1` 同样只跑 `npm run build`，不重装依赖。
+- 可沿用已有 `node_modules`、只跑 `npm run build` 的条件（三条同时满足）：
+
+  1. `package.json` 与 `package-lock.json` 自上次 `npm ci` 后均未改动；
+  2. 现有 `node_modules` 是上次 `npm ci` 的完整安装结果，期间没有手工 `npm install` / `uninstall` 增删包；
+  3. 产物可核对：把 `apps/web/dist` 的文件清单与哈希写入 `BUILD-INFO-todo-web.txt`，客户端内嵌产物须与 Web 包同哈希。
+
+- 必须严格 `npm ci` 的场景：
+
+  1. 干净机器 / CI / 首次构建（无 `node_modules`）；
+  2. `package.json` 或 `package-lock.json` 有任何变更；
+  3. 上一轮构建出现依赖相关报错，或需要证明依赖树由 lock 唯一决定；
+  4. 需要对外声明「依赖树可复现」时；v1.0.6 未走这条路线（其 `BUILD-INFO-todo-web.txt` 只记 `npm run build`），可核对性依赖该文件记录的三份产物哈希。
+
+- `npm ci` 会先删除 `node_modules` 再按 lock 重装，需要能访问 npm registry；离线环境只能走「沿用 `node_modules`」路径，并在 `build_command` 中如实记录只跑了 `npm run build`。
+
+**Linux 包启动说明**
+
+- 口径（二选一中的「写进 Linux 包说明」）：Linux 包 `todo-api_<版本>_linux_amd64.tar.gz` **不放** `启动说明.txt`，包内只有 `todo-api` + `db/` + `openapi/`；环境变量与启动方式写进 **Release 说明的「Linux 包启动说明」段**。Windows 包继续内附 `启动说明.txt`，两端口径并列，不互相替代。
+- 该段必写内容（可直接照录，注意 tar 包无顶层目录，需先建目录再解压）：
+
+```bash
+mkdir -p todo-api && tar -xzf todo-api_1.0.6_linux_amd64.tar.gz -C todo-api
+cd todo-api
+chmod +x todo-api
+export TODO_MIGRATIONS_DIR=db
+export TODO_OPENAPI_PATH=openapi/openapi.yaml
+export TODO_DB_PATH=data/todo.db
+./todo-api
+```
+
+- 默认监听 `127.0.0.1:8080`；`TODO_LISTEN_ADDR` 可改，`127.0.0.1:18091` 仅作隔离示例、不作默认值。
+- 出现 `database ready` 与 `listening` 即启动成功；`curl http://127.0.0.1:8080/api/healthz` 返回 200，且 `version` 为包版本。
+- 其余可选变量同 Windows 版：`TODO_RATE_LIMIT_PER_MINUTE`（默认 300）、`TODO_MAX_BODY_BYTES`（默认 1048576）。
+- 执行记录：v1.0.6 发布时该段缺失，已于 2026-12-16 用 `gh release edit v1.0.6 --notes-file` 将该段追加进 Release 说明（原有「新增 / 修复 / 已知问题」三节与产物校验行保留），tag 与五个资产未改动。
+
+**历史实测（2026-11-29，1.0.2）— 仅作追溯，不得作为当前产物引用**
 
 | 项 | 值 |
 |---|---|
-| 包路径 | `apps/windows/dist/todo-windows_1.0.2_win-x64.zip` |
+| 包路径 | `apps/windows/dist/todo-windows_1.0.2_win-x64.zip`（当次未按 `release\<版本>\` 归档） |
 | zip 大小 | 5,025,659 B |
 | zip SHA256 | `c9d9bf30d12ab618c35cd54a486ad801b0db78605106aa2432ad90d72774987a` |
 | exe SHA256 | `089a8f155b1fd2b18b6568d873101b077eaa9af1443831aea2acf00f04b6fa91` |
@@ -50,7 +99,25 @@
 | 包内清单 | `todo-windows.exe`、`README.txt`、`SHA256SUMS`（平铺） |
 | 旧 1.0.1 及更早 | 产物与哈希一律作废，不得在任何 release 说明、README 或验收记录中引用 |
 
-以上哈希均由实际文件复算：zip 用 `Get-FileHash`，exe 从包内解出后复算，与包内 `BUILD-INFO.txt` 记录一致；内嵌产物 `index-CGc8uekY.js` 已在 exe 内确认存在。
+以上 1.0.2 哈希由当次实际文件复算：zip 用 `Get-FileHash`，exe 从包内解出后复算，与同级 `BUILD-INFO.txt`（`apps/windows/dist/`，包外）记录一致；内嵌产物 `index-CGc8uekY.js` 已在 exe 内确认存在。
+
+**1.0.6 实测（2026-12-16，当前生效）**
+
+| 项 | 值 |
+|---|---|
+| 落位 | `release\v1.0.6\`：四个产物 + `SHA256SUMS` + 四份 `BUILD-INFO-todo-*.txt` |
+| Windows 客户端 | `todo-windows_1.0.6_win-x64.zip`　5,038,580 B　`e8e8d4a2a7a3a981e5b8a792def1afe81c297aad9affcbe07ecef5959ebfdb4c` |
+| 服务端 Windows | `todo-api_1.0.6_windows_amd64.zip`　9,393,236 B　`18b26625a187456a452bcc980f82c05a58fa4010ca55d149d830d628d2511dab` |
+| 服务端 Linux | `todo-api_1.0.6_linux_amd64.tar.gz`　9,162,147 B　`bcb8d84b1f6b1e2613a4a767698c8f2201cb8caeb6b1133e5d80d6fecb6ed292` |
+| Web | `todo-web_1.0.6.zip`　111,300 B　`77c39e0b5c3992cda05858f8af713ec07a1092122c7b28a5899478555bff4101` |
+| 构建来源 | 四份 BUILD-INFO 均记 `version=1.0.6`、`commit=38d6194f5e4ae9a4f03db58c6232cd338a72798d` |
+| 构建时间 | 客户端 2026-12-12 18:27:59 +08:00；服务端与 Web 2026-12-16 16:26:08 +08:00 |
+| 客户端包内清单 | `todo-windows.exe`、`README.txt`、`SHA256SUMS`（平铺三件） |
+| 服务端 Windows 包内清单 | `todo-api.exe`、`db/`、`openapi/`、`启动说明.txt`（无包内 SHA256SUMS） |
+| 服务端 Linux 包内清单 | `todo-api`、`db/`、`openapi/`（无说明文件，见「Linux 包启动说明」） |
+| 内嵌 Web 产物 | `index.html`、`assets/index-CmaMPl2u.css`、`assets/index-DVBT0uFW.js` |
+
+以上 1.0.6 大小与哈希于 2026-12-16 对 `release\v1.0.6\` 下实际文件复算，与 `SHA256SUMS` 及四份 `BUILD-INFO` 逐项一致。
 
 ## 二、Release 说明必写内容
 
@@ -62,6 +129,7 @@
 6. 产物清单与 `SHA256SUMS` 链接；Web zip 为平铺布局（`index.html` 与 `assets/` 在 zip 根，无 `dist/` 层）。
 7. 支持矩阵：Windows 10/11 x64（需 WebView2 Runtime）；Chrome/Edge 最近两个稳定版本；服务端 Windows x64、Linux x86_64。
 8. 已知限制：①登录连续失败 5 次的锁定状态仅存于进程内存，**服务端重启后立即清零**；②首版**会话不设有效期**，在所有者主动退出、本机重置密码或设备解绑前持续有效。两条均按 AC-FR01-05、AC-FR01-06 原文执行，不追加会话有效期与锁定持久化的断言。
+9. Linux 包启动说明：解压、`chmod +x`、四个路径变量与启动命令（照录第一节「Linux 包启动说明」原文）。Linux 包内不放 `启动说明.txt`，该段是 Linux 端唯一的启动说明载体，缺该段视为 release 说明不完整。
 
 ## 三、README 必须写到什么程度
 
@@ -156,7 +224,7 @@ README 需让一台**没有源码、没有 Node/Go** 的机器完成启动与主
 
 ## 六、发布检查单（按顺序勾选）
 
-1. 三端版本号一致，CHANGELOG 与 release 说明一致。
+1. 三端版本号一致；变更摘要以 GitHub Release 说明为唯一来源（仓库无 CHANGELOG，口径见下），release 说明与 tag、commit、四份 `BUILD-INFO` 记录一致。
 2. 全量测试通过：P0 缺陷为 0，P1 有处置结论。
 3. 四个产物齐备，`SHA256SUMS` 覆盖全部文件；Windows 包内三件平铺。
 4. tag 为附注标签，指向发布提交，未被移动。
@@ -166,6 +234,12 @@ README 需让一台**没有源码、没有 Node/Go** 的机器完成启动与主
 8. 升级与回滚演练按第五节完成并填表。
 9. 范围声明写明不含服务器部署、域名、HTTPS、容器编排。
 10. 上述证据截图与记录归档到 `docs/qa/releases/<tag>/`。
+
+**CHANGELOG 口径（2026-12-16 定）**
+
+- 仓库根目录没有 `CHANGELOG.md`，v1.0.6 发布时也未新增；变更摘要的唯一来源是 GitHub Release 说明（内容按第二节必写）。
+- 因此第 1 条不再要求「CHANGELOG 与 release 说明一致」：无该文件可比，写进检查单会变成永远无法勾选的空项。改为校验「release 说明完整」且「与 tag / commit / 四份 `BUILD-INFO` 记录一致」。
+- 若后续确需仓库内变更日志，应单独立项、先建 `CHANGELOG.md` 并指定维护责任人，再回填检查单，不与现有条目混用。
 
 ## 七、回滚边界声明（写入 release 说明）
 

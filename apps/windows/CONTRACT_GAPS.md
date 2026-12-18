@@ -70,6 +70,7 @@ D-7 未定义模块开关类命令；服务端已提供 `GET /modules` 与 `PATC
 `/sync/pull`、`/sync/push` 按 D-4 v1.3 接入 `internal/syncengine`；以下为实现层差异或契约未覆盖部分：
 
 - **设备会话令牌持久化**：`/sync/*` 仅接受设备会话，而重新登录产生的新会话无法再次绑定已占用设备。客户端在首次绑定成功后用 DPAPI 将令牌保存到本地 `device_session.bin`（与访问密码分离），重启复用；401 时删除令牌并尝试重新登录绑定，若返回 `DEVICE_ALREADY_BOUND` 则提示在 Web 端解绑后重连。设备密钥 `device.key` 本地生成并复用。
+- **后台认证暂停持久化**：服务端登录失败计数与手动登录、连接测试、后台会话恢复共用，后台若拿到 `invalid_password` / `account_locked` 仍按固定退避反复 `Login`，会迅速触发 5 次/15 分钟锁定。客户端把最近一次后台暂停写入数据目录 `auth-pause.json`，只含 `serverUrl`（规范化服务地址）、`credentialVersion`（保存凭据时轮换的随机标识）、`code`（`invalid_password` / `account_locked`）、`message`（提示文案）、`source`（触发入口）、`since` / `until`（起始与解除时间）；不含密码、令牌或可用于离线枚举密码的摘要。凭据更新或用户明确「手动重试」即解除，账号锁定期间保持原解除时间。**文件访问权限取决于所在目录的 ACL**：Go 的 `0600`/`0700` 权限位在 NTFS 上不生成 ACL，文件只继承数据目录的权限，实现不宣称「仅当前用户可读」。
 - **任务完成/恢复已入队（CR-007）**：服务端 `syncTaskPayload` 已支持 `status/completedAt`。客户端“完成/恢复”按全量 `update` 入队，payload 带 `title/projectId/dueDate/dueTime/priority/notes/recurrenceRule/recurrenceUntil/seriesId/status/completedAt`；本地投影同步补 `project_id/notes/recurrence_*/series_id/completed_at`，避免全量替换丢字段。完成时客户端**不**再入队“下一次”的 `create`，下一实例由服务端生成并经 `pull` 下发。
 - create 仍待提交时完成/恢复：复用临时 id、`baseVersion=1`，与 create 同批提交，由 `idMappings` 回填后生效；若 create 正在提交，则等待回填后按正式 id 处理。
 - 真实联调已通过（2026-11-29，服务端含 FR-11）：重复任务完成后服务端生成下一实例并经 `pull` 落到本地（次日 due，version=1）；客户端未入队“下一次” create。冲突后保留本地重定基重提成功（v4→v5）。联调设备已解绑，设备槽为空。

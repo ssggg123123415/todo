@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"todo/windows/internal/authguard"
 	"todo/windows/internal/connection"
 	"todo/windows/internal/localdb"
 )
@@ -42,6 +43,16 @@ type Status struct {
 	Offline      bool       `json:"offline"`
 	LastError    string     `json:"lastError,omitempty"`
 	LastSyncedAt *time.Time `json:"lastSyncedAt,omitempty"`
+	AuthError    *AuthError `json:"authError,omitempty"`
+}
+
+// AuthError 是后台自动认证暂停的对外快照：
+// invalid_password 表示凭据错误，account_locked 表示服务端锁定并提供可重试时间。
+type AuthError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Source  string `json:"source,omitempty"`
+	RetryAt string `json:"retryAt,omitempty"`
 }
 
 // TokenStore 负责设备会话令牌的持久化；绑定后必须复用。
@@ -64,6 +75,8 @@ type Options struct {
 	Interval   time.Duration
 	Location   *time.Location
 	OnChange   func(Status)
+	// Guard 记录后台认证暂停；收到凭据错误或锁定后同一凭据版本不再自动登录。
+	Guard *authguard.Guard
 }
 
 // Engine 是单例同步引擎；同一时间只允许一个同步周期。
@@ -190,21 +203,21 @@ func (e *Engine) SyncNow(ctx context.Context) error {
 	e.setStatus(Status{State: StateSyncing})
 	token, err := e.ensureSession(ctx, serverURL, password)
 	if err != nil {
-		e.reportError(err)
+		e.reportError(serverURL, err)
 		return err
 	}
 	if err := e.pushPending(ctx, serverURL, password, &token); err != nil {
-		e.reportError(err)
+		e.reportError(serverURL, err)
 		return err
 	}
-	if err := e.pullChanges(ctx, serverURL, &token); err != nil {
-		e.reportError(err)
+	if err := e.pullChanges(ctx, serverURL, password, &token); err != nil {
+		e.reportError(serverURL, err)
 		return err
 	}
 
 	meta, err := e.opts.DB.Meta(ctx)
 	if err != nil {
-		e.reportError(err)
+		e.reportError(serverURL, err)
 		return err
 	}
 	e.setStatus(Status{State: StateIdle, LastSyncedAt: meta.LastSyncedAt})
@@ -213,7 +226,7 @@ func (e *Engine) SyncNow(ctx context.Context) error {
 
 func (e *Engine) setStatus(status Status) {
 	e.mu.Lock()
-	changed := e.status != status
+	changed := !statusEqual(e.status, status)
 	e.status = status
 	callback := e.opts.OnChange
 	e.mu.Unlock()
@@ -222,7 +235,27 @@ func (e *Engine) setStatus(status Status) {
 	}
 }
 
-func (e *Engine) reportError(err error) {
+// statusEqual 按值比较状态，避免每次周期都因新指针触发 OnChange 与模块重载。
+func statusEqual(a, b Status) bool {
+	if a.State != b.State || a.Offline != b.Offline || a.LastError != b.LastError {
+		return false
+	}
+	if (a.LastSyncedAt == nil) != (b.LastSyncedAt == nil) {
+		return false
+	}
+	if a.LastSyncedAt != nil && !a.LastSyncedAt.Equal(*b.LastSyncedAt) {
+		return false
+	}
+	if (a.AuthError == nil) != (b.AuthError == nil) {
+		return false
+	}
+	if a.AuthError != nil && *a.AuthError != *b.AuthError {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) reportError(serverURL string, err error) {
 	connErr := connection.AsError(err)
 	status := Status{State: StateError, LastError: connErr.Message}
 	switch connErr.Code {
@@ -230,7 +263,22 @@ func (e *Engine) reportError(err error) {
 		status.State = StateOffline
 		status.Offline = true
 	}
+	if pause := e.opts.Guard.Pause(serverURL); pause != nil {
+		status.AuthError = authErrorFrom(pause)
+		status.LastError = pause.Message
+	}
 	e.setStatus(status)
+}
+
+func authErrorFrom(pause *authguard.Pause) *AuthError {
+	if pause == nil {
+		return nil
+	}
+	result := &AuthError{Code: pause.Code, Message: pause.Message, Source: pause.Source}
+	if !pause.Until.IsZero() {
+		result.RetryAt = pause.Until.UTC().Format(time.RFC3339)
+	}
+	return result
 }
 
 func (e *Engine) location() *time.Location {
@@ -261,10 +309,16 @@ func (e *Engine) ensureSession(ctx context.Context, serverURL, password string) 
 		}
 	}
 
+	// 首次认证同样受凭据暂停约束：错误密码或锁定后不再自动消耗服务端失败次数。
+	if pause := e.opts.Guard.Check(serverURL, "sync.login"); pause != nil {
+		return "", authPauseError(pause, e.now())
+	}
 	token, err := e.opts.Client.Login(ctx, serverURL, password)
 	if err != nil {
+		e.noteAuthFailure(serverURL, "sync.login", err)
 		return "", err
 	}
+	e.opts.Guard.Succeeded(serverURL, "sync.login")
 	return e.bindSession(ctx, serverURL, token)
 }
 
@@ -293,15 +347,38 @@ func (e *Engine) bindSession(ctx context.Context, serverURL, token string) (stri
 }
 
 // refreshSession 处理 401：丢弃旧令牌，重新登录并绑定。
+// 拉取或推送中的会话刷新同样受凭据暂停约束，锁定等待期间不叠加登录请求。
 func (e *Engine) refreshSession(ctx context.Context, serverURL, password string) (string, error) {
 	if e.opts.TokenStore != nil {
 		_ = e.opts.TokenStore.Delete()
 	}
+	if pause := e.opts.Guard.Check(serverURL, "sync.refresh"); pause != nil {
+		return "", authPauseError(pause, e.now())
+	}
 	token, err := e.opts.Client.Login(ctx, serverURL, password)
 	if err != nil {
+		e.noteAuthFailure(serverURL, "sync.refresh", err)
 		return "", err
 	}
+	e.opts.Guard.Succeeded(serverURL, "sync.refresh")
 	return e.bindSession(ctx, serverURL, token)
+}
+
+// noteAuthFailure 只在凭据错误或账号锁定时记录暂停，网络类失败仍走原有退避。
+func (e *Engine) noteAuthFailure(serverURL, source string, err error) {
+	connErr := connection.AsError(err)
+	switch connErr.Code {
+	case connection.CodeInvalidPassword, connection.CodeAccountLocked:
+		e.opts.Guard.Failed(serverURL, source, connErr.Code, connErr.Message, connErr.RetryAfterSeconds)
+	}
+}
+
+func authPauseError(pause *authguard.Pause, now time.Time) error {
+	return &connection.Error{
+		Code:              pause.Code,
+		Message:           pause.Message,
+		RetryAfterSeconds: pause.RetryAfter(now),
+	}
 }
 
 /* ---------- 推送 ---------- */
@@ -538,13 +615,13 @@ func (e *Engine) applyPushResults(ctx context.Context, batch []localdb.Operation
 
 /* ---------- 拉取 ---------- */
 
-func (e *Engine) pullChanges(ctx context.Context, serverURL string, token *string) error {
+func (e *Engine) pullChanges(ctx context.Context, serverURL, password string, token *string) error {
 	for page := 0; page < 10000; page++ {
 		meta, err := e.opts.DB.Meta(ctx)
 		if err != nil {
 			return err
 		}
-		response, err := e.pullPage(ctx, serverURL, token, meta.PullSeq)
+		response, err := e.pullPage(ctx, serverURL, password, token, meta.PullSeq)
 		if err != nil {
 			return err
 		}
@@ -592,13 +669,13 @@ func (e *Engine) pullChanges(ctx context.Context, serverURL string, token *strin
 	return errors.New("拉取分页超过上限，已停止")
 }
 
-func (e *Engine) pullPage(ctx context.Context, serverURL string, token *string, sinceSeq int64) (connection.SyncPullResponse, error) {
+func (e *Engine) pullPage(ctx context.Context, serverURL, password string, token *string, sinceSeq int64) (connection.SyncPullResponse, error) {
 	response, err := e.opts.Client.PullChanges(ctx, serverURL, *token, sinceSeq, pullLimit)
 	if err == nil {
 		return response, nil
 	}
 	if connection.AsError(err).Code == connection.CodeUnauthorized && strings.TrimSpace(*token) != "" {
-		newToken, refreshErr := e.refreshSession(ctx, serverURL, e.mustPassword())
+		newToken, refreshErr := e.refreshSession(ctx, serverURL, password)
 		if refreshErr != nil {
 			return response, refreshErr
 		}
@@ -606,17 +683,6 @@ func (e *Engine) pullPage(ctx context.Context, serverURL string, token *string, 
 		return e.opts.Client.PullChanges(ctx, serverURL, *token, sinceSeq, pullLimit)
 	}
 	return response, err
-}
-
-func (e *Engine) mustPassword() string {
-	if e.opts.Password == nil {
-		return ""
-	}
-	password, err := e.opts.Password()
-	if err != nil {
-		return ""
-	}
-	return password
 }
 
 func newBatchID() string {

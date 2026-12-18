@@ -117,6 +117,14 @@ export function SettingsPage() {
     return () => window.clearTimeout(timer);
   }, [retryAfter]);
 
+  // 同步卡片锁定倒计时的时钟；只在存在可重试时间时走秒。
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    if (!syncState?.authError?.retryAt) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [syncState?.authError?.retryAt]);
+
   async function handleTestConnection() {
     const url = serverUrl.trim();
     if (!url) {
@@ -286,6 +294,17 @@ export function SettingsPage() {
   // D-7 §2.3：failed 不计入 pendingCount，需单独展示失败项数与可读原因。
   const failedCount = syncState?.counts?.failed ?? 0;
   const syncErrorText = syncState?.lastError ? syncErrorLabel(syncState.lastError) : null;
+  // 后台认证暂停：凭据错误与账号锁定分开提示，锁定时给出可重试时间。
+  const authError = syncState?.authError ?? null;
+  const authRetryAt = authError?.retryAt ? new Date(authError.retryAt).getTime() : 0;
+  const lockRemaining = authRetryAt > 0 ? Math.max(0, Math.ceil((authRetryAt - clock) / 1000)) : 0;
+  const authErrorText = authError
+    ? authError.code === 'account_locked'
+      ? authError.retryAt
+        ? t('settings.sync.authLocked').replace('{time}', formatDateTime(authError.retryAt))
+        : t('settings.sync.authLockedNoTime')
+      : t('settings.sync.authInvalidPassword')
+    : null;
 
   return (
     <div className="page">
@@ -667,7 +686,7 @@ export function SettingsPage() {
               type="button"
               className="btn btn-ghost btn-sm"
               onClick={() => void retrySync()}
-              disabled={readOnly || !syncState}
+              disabled={readOnly || !syncState || lockRemaining > 0}
             >
               {t('settings.retrySync')}
             </button>
@@ -687,6 +706,23 @@ export function SettingsPage() {
                 <span className="kv-key">{t('settings.lastSyncedAt')}</span>
                 <span className="kv-value">{formatDateTime(syncState.lastSyncedAt)}</span>
               </div>
+              {authErrorText ? (
+                <div
+                  className="banner banner-error"
+                  role="alert"
+                  style={{ marginTop: 'var(--space-3)' }}
+                >
+                  <div>{authErrorText}</div>
+                  {lockRemaining > 0 ? (
+                    <div className="inline-note">
+                      {t('settings.connection.retryAfter').replace('{seconds}', String(lockRemaining))}
+                    </div>
+                  ) : null}
+                  {authError?.code === 'account_locked' && authError.message ? (
+                    <div className="inline-note">{authError.message}</div>
+                  ) : null}
+                </div>
+              ) : null}
               {failedCount > 0 || syncErrorText ? (
                 <div
                   className="banner banner-warning"

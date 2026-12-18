@@ -266,6 +266,11 @@ export const messages = {
   'settings.epoch': '同步 epoch',
   'settings.lastSyncedAt': '最近同步',
   'settings.retrySync': '手动重试',
+  'settings.sync.authInvalidPassword':
+    '访问密码错误，后台已暂停自动同步；请在连接设置中更新访问密码后保存',
+  'settings.sync.authLocked': '账号已锁定，后台已暂停自动同步；可在 {time} 后重试',
+  'settings.sync.authLockedNoTime': '账号已锁定，后台已暂停自动同步；请稍后重试',
+  'settings.sync.authPausedSource': '触发入口：{source}',
   'settings.dev': '开发信息',
   'settings.apiMode': '请求模式',
   'settings.mockScenario': 'mock 场景',

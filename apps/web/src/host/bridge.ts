@@ -37,6 +37,15 @@ export interface SyncCounts {
   total: number;
 }
 
+/** 后台自动认证暂停：invalid_password 为凭据错误，account_locked 为账号锁定 */
+export interface SyncAuthError {
+  code: string;
+  message: string;
+  source?: string;
+  retryAt?: string | null;
+  retryAfterSeconds?: number;
+}
+
 /** D-7 §2.3 六态 + 游标 */
 export interface SyncState {
   state: SyncStatus;
@@ -44,6 +53,7 @@ export interface SyncState {
   counts?: SyncCounts;
   conflict: SyncConflict | null;
   lastError: SyncError | null;
+  authError?: SyncAuthError | null;
   pullSeq: number;
   epoch: number;
   lastSyncedAt: string | null;
