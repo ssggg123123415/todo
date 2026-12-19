@@ -1,0 +1,18 @@
+{
+  "ambiguous": [],
+  "complete": true,
+  "fields": {
+    "dueDate": "2026-12-20",
+    "dueTime": "10:00",
+    "priority": null,
+    "projectId": null,
+    "projectName": null,
+    "title": "买牛奶",
+    "workspaceId": null
+  },
+  "missing": [],
+  "module": "tasks",
+  "moduleEnabled": true,
+  "raw": "明天 10:00 买牛奶",
+  "source": "server"
+}

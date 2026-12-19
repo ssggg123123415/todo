@@ -1,0 +1,63 @@
+GAP-01 隔离环境复验 —— 执行命令与隔离参数（2026-12-19，Asia/Shanghai）
+=====================================================================
+
+一、隔离边界
+------------
+- 服务端：隔离端口 127.0.0.1:18090（未使用 8080 / 8081；8080 仍由常驻 F:\opentodo\opentodo.exe 占用）。
+- 服务端数据库：%TEMP%\gap01-2026-12-19\api\gap01-todo.db（全新临时库，经 TODO_DB_PATH 指定）。
+  未对 services/api/data/app.db 做任何读写。
+- 客户端数据目录：%TEMP%\gap01-2026-12-19\client（经 TODO_WINDOWS_DATA_DIR 语义的同一目录注入，
+  由复验脚本直接使用，不接触真实 %LOCALAPPDATA%\Todo）。
+- 未执行任何 git 写操作（无 commit/push/tag/checkout/stash）。
+- 证据目录：f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19
+
+二、构建隔离服务端
+------------------
+cd f:\sgsgsg\todo\project\services\api
+go build -o "$env:TEMP\gap01-2026-12-19\bin\todo-api.exe" .
+（产物 16,859,648 字节；如 01-setup.txt 所示，前一次准备阶段已确认 /api/setup 返回 201）
+
+三、基线自检（改动未提交的工作区）
+----------------------------------
+cd f:\sgsgsg\todo\project\apps\windows
+go test ./internal/app ./internal/bridge ./internal/capture
+  -> ok todo/windows/internal/app, ok todo/windows/internal/bridge, ok todo/windows/internal/capture
+
+cd f:\sgsgsg\todo\project\apps\web
+npm run typecheck
+  -> tsc --noEmit 通过（无输出）
+
+四、端到端复验（真实 App 装配 + 真实 syncengine + 真实桥帧 + 隔离服务端）
+--------------------------------------------------------------------------
+复验脚本：apps/windows/internal/app/gap01_verify_test.go（临时文件，已归档为 gap01_verify_test.go.txt，
+运行后已从仓库删除，不属于交付改动）。脚本按采集页真实发出的桥帧调用
+capture.parse / capture.saveDraft / capture.getDraft / capture.commit，并直接装配
+config + localdb + connection + syncengine（与 app.Run 相同依赖），跳过 WebView2 绘制层。
+
+$root = Join-Path $env:TEMP 'gap01-2026-12-19'
+$env:GAP01_API_EXE        = "$root\bin\todo-api.exe"
+$env:GAP01_API_ADDR       = '127.0.0.1:18090'
+$env:GAP01_API_DB         = "$root\api\gap01-todo.db"
+$env:GAP01_DATA_DIR       = "$root\client"
+$env:GAP01_EVIDENCE       = 'f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19'
+$env:GAP01_MIGRATIONS_DIR = 'f:\sgsgsg\todo\project\db'
+$env:GAP01_OPENAPI_PATH   = 'f:\sgsgsg\todo\project\openapi\openapi.yaml'
+$env:GAP01_PASSWORD       = 'gap01-isolated-2026'
+
+cd f:\sgsgsg\todo\project\apps\windows
+go test -run TestGAP01IsolatedVerification -v -count=1 -timeout 300s ./internal/app
+
+服务端由脚本以子进程启动，环境变量：
+  TODO_LISTEN_ADDR=127.0.0.1:18090
+  TODO_DB_PATH=%TEMP%\gap01-2026-12-19\api\gap01-todo.db
+  TODO_MIGRATIONS_DIR=f:\sgsgsg\todo\project\db
+  TODO_OPENAPI_PATH=f:\sgsgsg\todo\project\openapi\openapi.yaml
+
+“断网”用终止服务端子进程实现（连接被拒绝），恢复联网用同一数据库重新启动服务端实现，
+不修改客户端连接地址，符合 A1/A2/A3 的断网—重启—恢复语义。
+
+五、结果
+--------
+--- PASS: TestGAP01IsolatedVerification (8.32s)
+ok  todo/windows/internal/app  8.470s
+自动同步耗时 3.008s（恢复服务端后引擎在既有调度内自动推送，未点“重试同步”）

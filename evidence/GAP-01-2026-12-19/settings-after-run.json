@@ -1,0 +1,11 @@
+{
+  "serverUrl": "http://127.0.0.1:18090/api",
+  "autostart": true,
+  "hotkey": "Ctrl+Alt+Space",
+  "basePath": "/app",
+  "locale": "zh-CN",
+  "timezone": "",
+  "captureDraft": "",
+  "trayHintShown": false,
+  "consumedNotices": []
+}

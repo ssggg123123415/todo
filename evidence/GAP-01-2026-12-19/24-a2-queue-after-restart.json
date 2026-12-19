@@ -1,0 +1,25 @@
+{
+  "items": [
+    {
+      "action": "create",
+      "batchId": "batch_0885af4fa3094e7bb6358e440a519f13",
+      "clientOperationId": "gap01-1797691670298467400",
+      "entityId": "tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353",
+      "entityType": "task",
+      "errorCode": "",
+      "errorMessage": "",
+      "id": 1,
+      "origin": "windows_capture",
+      "payload": {
+        "title": "买牛奶（离线）",
+        "dueDate": "2026-12-20",
+        "dueTime": "10:00",
+        "priority": "high",
+        "status": "active"
+      },
+      "state": "pending",
+      "tempId": "tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353"
+    }
+  ],
+  "total": 1
+}

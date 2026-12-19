@@ -26,6 +26,8 @@ var (
 	ErrTextTooLong = errors.New("捕获文本不能超过 2000 字")
 	// ErrTitleTooLong 表示解析出的任务标题超过 200 码点。
 	ErrTitleTooLong = errors.New("任务标题不能超过 200 字")
+	// ErrInvalidFields 表示确认表单显式回传的任务字段不合法（GAP-01 W2）。
+	ErrInvalidFields = errors.New("任务字段不合法")
 )
 
 var (
@@ -63,6 +65,15 @@ type TaskFields struct {
 type Selection struct {
 	ProjectID   string
 	WorkspaceID string
+}
+
+// CommitOptions 是 capture.commit 的可选扩展参数（GAP-01）：
+// Fields 非空表示直接采用用户在确认表单里改过的字段，不再重解析文本；
+// ClientOperationID 非空时用作队列行的 client_operation_id，用于重试幂等。
+type CommitOptions struct {
+	Selection
+	Fields            *TaskFields
+	ClientOperationID string
 }
 
 // FinanceFields 对应 CaptureFinanceFields。
@@ -355,22 +366,91 @@ func (r Result) TaskPayload() (TaskCreatePayload, bool) {
 		return TaskCreatePayload{}, false
 	}
 	fields, ok := r.Fields.(TaskFields)
-	if !ok || strings.TrimSpace(fields.Title) == "" {
+	if !ok {
 		return TaskCreatePayload{}, false
 	}
-	payload := TaskCreatePayload{
-		Title:     fields.Title,
-		DueDate:   fields.DueDate,
-		DueTime:   fields.DueTime,
-		ProjectID: fields.ProjectID,
-		Status:    "active",
-	}
-	if fields.Priority != nil {
-		payload.Priority = *fields.Priority
-	} else {
-		payload.Priority = "none"
+	payload, err := BuildTaskPayload(fields)
+	if err != nil {
+		return TaskCreatePayload{}, false
 	}
 	return payload, true
+}
+
+// BuildTaskPayload 由显式字段构造 TaskCreate payload，并做入队前校验（GAP-01 W2）。
+// 校验失败返回包装 ErrInvalidFields 或 ErrTitleTooLong 的错误，调用方不得写队列。
+func BuildTaskPayload(fields TaskFields) (TaskCreatePayload, error) {
+	title := strings.TrimSpace(fields.Title)
+	if title == "" {
+		return TaskCreatePayload{}, fmt.Errorf("%w：标题不能为空", ErrInvalidFields)
+	}
+	if utf8.RuneCountInString(title) > MaxTitleRunes {
+		return TaskCreatePayload{}, ErrTitleTooLong
+	}
+
+	priority := "none"
+	if fields.Priority != nil && strings.TrimSpace(*fields.Priority) != "" {
+		priority = strings.ToLower(strings.TrimSpace(*fields.Priority))
+		switch priority {
+		case "none", "low", "medium", "high":
+		default:
+			return TaskCreatePayload{}, fmt.Errorf("%w：优先级必须是 none/low/medium/high", ErrInvalidFields)
+		}
+	}
+
+	dueDate, err := optionalDate(fields.DueDate)
+	if err != nil {
+		return TaskCreatePayload{}, err
+	}
+	dueTime, err := optionalClock(fields.DueTime)
+	if err != nil {
+		return TaskCreatePayload{}, err
+	}
+
+	return TaskCreatePayload{
+		Title:     title,
+		DueDate:   dueDate,
+		DueTime:   dueTime,
+		Priority:  priority,
+		ProjectID: optionalTrimmed(fields.ProjectID),
+		Status:    "active",
+	}, nil
+}
+
+// optionalDate 校验 YYYY-MM-DD；空值表示不设置。
+func optionalDate(value *string) (*string, error) {
+	trimmed := optionalTrimmed(value)
+	if trimmed == nil {
+		return nil, nil
+	}
+	parsed, err := time.Parse("2006-01-02", *trimmed)
+	if err != nil || parsed.Format("2006-01-02") != *trimmed {
+		return nil, fmt.Errorf("%w：截止日期必须是 YYYY-MM-DD", ErrInvalidFields)
+	}
+	return trimmed, nil
+}
+
+// optionalClock 校验 HH:MM；空值表示不设置。
+func optionalClock(value *string) (*string, error) {
+	trimmed := optionalTrimmed(value)
+	if trimmed == nil {
+		return nil, nil
+	}
+	parsed, err := time.Parse("15:04", *trimmed)
+	if err != nil || parsed.Format("15:04") != *trimmed {
+		return nil, fmt.Errorf("%w：截止时间必须是 HH:MM", ErrInvalidFields)
+	}
+	return trimmed, nil
+}
+
+func optionalTrimmed(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 // NewUUID 生成 RFC 4122 v4 UUID，用作 clientOperationId。

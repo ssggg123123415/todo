@@ -455,6 +455,13 @@ export const messages = {
   'capture.projectRequired': '该名称对应多个工作区项目，请选择具体项目',
   'capture.projectInbox': '收件箱（无项目）',
   'capture.projectHint': '跨工作区同名项目必须显式选择，不做猜测',
+  'capture.localPreview': '离线本地解析，结果待确认',
+  'capture.draftHintDesktop': '草稿保存在客户端，重启后仍会恢复',
+  'capture.queued': '已加入待同步队列',
+  'capture.draftSaved': '已保存草稿',
+  'capture.draftOnly': '结果需要联网确认，已保留草稿',
+  'capture.localDraftSaved': '离线仅保存草稿，联网后再写入',
+  'capture.queueError': '写入待同步队列失败，输入已保留',
 
   'backup.title': '备份与恢复',
   'backup.subtitle': '手动备份、恢复与 JSON 导出；首版不支持定时备份',

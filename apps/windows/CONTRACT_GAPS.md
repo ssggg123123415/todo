@@ -129,6 +129,18 @@ D-7 §2.3 只定义 `lastError = {code, message, at}` 的结构，未给出 `cod
 - 普通同步唤醒（周期、`app.ready`、页面刷新）本身仍不解除暂停，与 §2.14 “不解除暂停”一致。
 - 上述两点解除入口与暂停期间新增的 `/bootstrap` 复核未被 §2.14 列明，属待追认的口径差异；如需并入契约，应由契约方发变更单，客户端再跟随。
 
+### CAP-GAP-13 捕获提交的显式字段与提交幂等（GAP-01）
+
+D-7 §2.4 的 `capture.commit` 只定义入参 `{text}`，无法表达用户在确认表单里改过的标题/日期/时间/优先级/项目；壳层每次调用都生成新的 `clientOperationId`，超时重试或多击会产生第二条队列行。客户端处理（**仅登记，不改冻结契约**）：
+
+- 同一命令上增加可选 `clientOperationId` 与可选 `fields`（`title/dueDate/dueTime/priority/projectId/workspaceId/projectName`），性质与 CAP-GAP-08 的 `projectId/workspaceId` 相同，属非契约扩展；缺省路径（不传 `fields`）行为完全不变，仍按原文重新解析。
+- 提供 `fields` 时不再重解析文本，也不发起网络请求，由客户端直接校验后构造 `TaskCreate`（`status=active`）：标题非空且 ≤200 码点，`priority ∈ none/low/medium/high`，`dueDate` 为 `YYYY-MM-DD`，`dueTime` 为 `HH:MM`；校验失败返回 `invalid_capture`，不写队列。只有项目名、没有 `projectId` 时按 D-7 §2.11 保留草稿，不做离线猜测。
+- 提供 `clientOperationId` 时用作队列行 `client_operation_id`；命中既有行则不新增，返回既有 `operation` 摘要 + 当前 `pendingCount`，并附 `duplicate:true`（非契约字段）。未提供时维持原生成逻辑。
+- 离线本地解析读取 `local_modules` 最近投影设置 `moduleEnabled`（未知按启用处理）；模块停用时 `complete=false`，`capture.commit` 只保留草稿，避免写入注定 `failed` 的队列行。
+- 不修改 `docs/contracts/D-4`、`docs/contracts/D-7`、`openapi/openapi.yaml`；待契约方发版后再对齐或收回。
+
+> 编号说明：本卡原定登记为 CAP-GAP-12，该编号已被「未初始化错误码与认证暂停（GAP-06）」占用，故本条按顺序登记为 CAP-GAP-13。
+
 ## 三、实现说明（非缺口）
 
 - `settings.testConnection` 不写入设置；`setAutostart/setHotkey` 失败以结果对象返回，不抛 RPC 异常。

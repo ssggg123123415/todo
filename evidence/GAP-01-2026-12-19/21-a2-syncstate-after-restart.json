@@ -1,0 +1,17 @@
+{
+  "authError": null,
+  "conflict": null,
+  "counts": {
+    "conflict": 0,
+    "failed": 0,
+    "pending": 1,
+    "submitting": 0,
+    "total": 1
+  },
+  "epoch": 0,
+  "lastError": null,
+  "lastSyncedAt": "2026-12-19T14:47:49.7320324Z",
+  "pendingCount": 1,
+  "pullSeq": 1,
+  "state": "pending"
+}

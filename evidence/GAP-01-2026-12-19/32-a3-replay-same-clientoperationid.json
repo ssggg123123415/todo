@@ -1,0 +1,48 @@
+{
+  "clientBatchId": "gap01-replay-1797691676830034700",
+  "idMappings": [
+    {
+      "entityId": "34b1d9660369659dd9132ff10fba019e",
+      "entityType": "task",
+      "tempId": "tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353"
+    }
+  ],
+  "results": [
+    {
+      "clientOperationId": "gap01-1797691670298467400",
+      "conflict": null,
+      "entity": {
+        "completedAt": null,
+        "createdAt": "2026-12-19T14:47:56Z",
+        "createdSource": "windows_capture",
+        "credentialName": null,
+        "deletedAt": null,
+        "dueDate": "2026-12-20",
+        "dueTime": "10:00",
+        "id": "34b1d9660369659dd9132ff10fba019e",
+        "notes": null,
+        "occurrenceDate": null,
+        "priority": "high",
+        "projectId": null,
+        "recurrenceAnchorDay": null,
+        "recurrenceRule": "none",
+        "recurrenceUntil": null,
+        "seriesId": null,
+        "source": "windows_capture",
+        "status": "active",
+        "title": "买牛奶（离线）",
+        "updatedAt": "2026-12-19T14:47:56Z",
+        "version": 1
+      },
+      "entityId": "34b1d9660369659dd9132ff10fba019e",
+      "entityType": "task",
+      "error": null,
+      "status": "duplicate",
+      "tempId": "tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353",
+      "version": 1
+    }
+  ],
+  "serverSeq": 2,
+  "serverTime": "2026-12-19T14:47:56Z",
+  "syncEpoch": 0
+}

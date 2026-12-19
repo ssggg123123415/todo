@@ -153,12 +153,34 @@ export interface CaptureOperation {
   tempId: string;
 }
 
+/** GAP-01：确认表单回传的任务字段（客户端扩展，非契约） */
+export type CaptureCommitFields = {
+  title: string;
+  dueDate?: string | null;
+  dueTime?: string | null;
+  priority?: string | null;
+  projectId?: string | null;
+  workspaceId?: string | null;
+  projectName?: string | null;
+};
+
+/** GAP-01：capture.commit 可选参数；缺省时不传 fields，壳层保持原重解析行为 */
+export type CaptureCommitParams = {
+  text: string;
+  projectId?: string;
+  workspaceId?: string;
+  clientOperationId?: string;
+  fields?: CaptureCommitFields;
+};
+
 export type CaptureCommitResult =
   | {
       queued: true;
       preview: CapturePreview;
       pendingCount: number;
       operation: CaptureOperation;
+      /** 同一 clientOperationId 重试命中既有队列行时为 true，不新增行 */
+      duplicate?: boolean;
     }
   | {
       queued: false;

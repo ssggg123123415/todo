@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ type fakeBackend struct {
 	hotkeyErr     error
 	readyCalls    int
 	moduleCalls   []string
+	lastCommit    capture.CommitOptions
 }
 
 func (f *fakeBackend) HostInfo() map[string]any {
@@ -74,6 +76,11 @@ func (f *fakeBackend) CaptureParse(context.Context, string, ...capture.Selection
 }
 
 func (f *fakeBackend) CaptureCommit(context.Context, string, ...capture.Selection) (any, error) {
+	return map[string]any{"queued": true, "pendingCount": 1}, nil
+}
+
+func (f *fakeBackend) CaptureCommitWithOptions(_ context.Context, _ string, options capture.CommitOptions) (any, error) {
+	f.lastCommit = options
 	return map[string]any{"queued": true, "pendingCount": 1}, nil
 }
 
@@ -249,6 +256,42 @@ func TestQueueValidation(t *testing.T) {
 	result := got.result.(map[string]any)
 	if result["limit"] != 10 {
 		t.Fatalf("limit not passed: %+v", result)
+	}
+}
+
+func TestCaptureCommitOptionalFields(t *testing.T) {
+	bridge, backend, responder := newTestBridge(t)
+
+	bridge.Handle(`{"id":1,"type":"request","method":"capture.commit","params":{"text":"明天 10:00 买牛奶","clientOperationId":"op-1","fields":{"title":"买牛奶（离线）","dueDate":"2026-12-20","dueTime":"10:00","priority":"high","projectId":"p-1","workspaceId":"ws-1","projectName":"课程"}}}`)
+	got := waitResponse(t, responder)
+	if !got.ok {
+		t.Fatalf("unexpected response: %+v", got)
+	}
+	if backend.lastCommit.ClientOperationID != "op-1" {
+		t.Fatalf("clientOperationId = %q", backend.lastCommit.ClientOperationID)
+	}
+	fields := backend.lastCommit.Fields
+	if fields == nil || fields.Title != "买牛奶（离线）" || fields.Priority == nil || *fields.Priority != "high" {
+		t.Fatalf("fields not passed: %+v", fields)
+	}
+	if fields.ProjectID == nil || *fields.ProjectID != "p-1" || fields.DueTime == nil || *fields.DueTime != "10:00" {
+		t.Fatalf("unexpected fields: %+v", fields)
+	}
+
+	// 缺省调用保持旧行为：不传 fields 时仍由壳层重新解析文本。
+	bridge.Handle(`{"id":2,"type":"request","method":"capture.commit","params":{"text":"买牛奶"}}`)
+	if got = waitResponse(t, responder); !got.ok {
+		t.Fatalf("unexpected response: %+v", got)
+	}
+	if backend.lastCommit.Fields != nil || backend.lastCommit.ClientOperationID != "" {
+		t.Fatalf("default path should keep legacy behaviour: %+v", backend.lastCommit)
+	}
+
+	// 超长标题在桥层拒绝，不下发到后端。
+	bridge.Handle(`{"id":3,"type":"request","method":"capture.commit","params":{"text":"买牛奶","fields":{"title":"` + strings.Repeat("a", 201) + `"}}}`)
+	got = waitResponse(t, responder)
+	if got.ok || got.code != "invalid_params" {
+		t.Fatalf("unexpected long title response: %+v", got)
 	}
 }
 

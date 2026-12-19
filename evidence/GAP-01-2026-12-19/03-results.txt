@@ -1,0 +1,91 @@
+GAP-01 隔离环境复验结论（2026-12-19）
+=====================================
+
+结论总览
+--------
+A1 离线采集页经宿主桥入队 ............ 通过
+A2 重启后待同步队列保留 .............. 通过
+A3 恢复联网自动同步、服务端只落一条 ... 通过
+
+前置条件（脚本内自动满足并留证）
+--------------------------------
+- 隔离服务端全新库：/api/setup 返回 201（见 test-run.log 首行、server.log）。
+- 客户端已保存连接且成功同步过一次：10-precondition-syncstate.json 中 lastSyncedAt 非空、pullSeq=1。
+- 起始队列干净：10-precondition-syncstate.json 中 pendingCount=0、counts.failed=0。
+
+A1 离线捕获入队 —— 通过
+------------------------
+证据链：
+1. 在线解析走服务端：11-a1-parse-online.json -> source=server、module=tasks，确认桥在线路径可用。
+2. 断网判定：12-a1-engine-status-offline.json -> state=offline、offline=true
+   （对应验收步骤 2「同步状态变为 offline」；此时服务端已终止，见 server.log 时间线）。
+3. 离线解析回落本地：13-a1-parse-offline.json -> source=local、pendingConfirmation=true、
+   complete=true、moduleEnabled=true、fields.title=买牛奶、dueDate=2026-12-20、dueTime=10:00。
+   页面据此展示「离线本地解析，结果待确认」，不再走「解析失败」分支（页面映射见 CapturePage.tsx L255-L263、L581-L585）。
+4. 确认表单改标题后经 capture.commit 入队：14-a1-commit.json -> queued=true、pendingCount=1，
+   preview.fields.title=买牛奶（离线），说明确认后的字段未被原文重解析覆盖（R4/W2）。
+5. 队列状态：17-a1-queue.json -> 恰好 1 行，origin=windows_capture、action=create、
+   state=pending、entityType=task、entityId=tempId=tmp_ffc8db42-…、payload 标题/日期/时间/优先级与提交一致。
+6. 同步状态口径：16-a1-syncstate.json -> pendingCount=1、counts.failed=0、counts.pending=1。
+7. 草稿清空：settings-after-run.json -> captureDraft=""（入队成功后清空）。
+8. 幂等（附加）：15-a1-commit-retry-same-opid.json -> duplicate=true、pendingCount=1；
+   18-a1-queue-after-retry.json -> 仍为 1 行，同 clientOperationId。同一笔提交重试不会产生第二条队列行（R6/W3）。
+9. 离线期间服务端无新增：A1 阶段服务端进程已终止，server.log 中该笔任务的首次 /api/sync/push
+   出现在恢复联网之后（22:47:56），离线期间不存在服务端写入。
+
+判定：步骤 4/5 同时成立（queued=true、pendingCount 由 0 变 1），无「解析失败/写入失败」，
+服务端离线期间无新增 -> 通过。
+
+A2 重启保留 —— 通过
+-------------------
+证据链：
+1. 未提交草稿落盘：20-a2-settings-before-restart.json -> captureDraft="周末整理书桌"。
+2. 模拟退出：停止 syncengine、关闭 local.db 与日志句柄（等价托盘退出后的资源释放）。
+3. 同数据目录重新装配后仍断网：21-a2-syncstate-after-restart.json -> pendingCount=1、counts.failed=0。
+4. 队列行内容不变：24-a2-queue-after-restart.json -> 1 行、同 clientOperationId、state=pending。
+5. 草稿恢复：22-a2-draft-after-restart.json -> capture.getDraft 返回 "周末整理书桌"
+   （对应页面挂载时 capture.getDraft 回填并提示「已恢复上次未提交的草稿」）。
+6. 断网重试不吞队列：23-a2-syncstate-offline-retry.json -> 重启后引擎尝试同步失败，pendingCount 仍为 1。
+
+判定：重启后 pendingCount=1 且草稿恢复同时成立 -> 通过。
+
+A3 恢复联网自动同步且不重复 —— 通过
+-----------------------------------
+证据链：
+1. 恢复联网后未点任何按钮：重新以同一临时库启动服务端，引擎在既有调度内自动完成推送。
+   30-a3-syncstate-after-auto-sync.json -> pendingCount=0、counts.failed=0、state=synced、
+   lastSyncedAt 更新为 14:47:56Z；test-run.log 记录自动同步耗时 3.008s。
+2. 本地队列清空：37-a3-queue-after-auto-sync.json -> total=0。
+3. 服务端恰好一条：31-a3-server-tasks.json -> items 长度 1，title=买牛奶（离线），
+   source/createdSource=windows_capture，dueDate=2026-12-20、dueTime=10:00、priority=high，version=1。
+4. clientOperationId 幂等（服务端重放）：32-a3-replay-same-clientoperationid.json ->
+   同 clientOperationId 重放返回 status=duplicate、entityId 与首次一致；
+   33-a3-server-tasks-after-replay.json -> 仍为 1 条。
+5. 再重启不新增：34-a3-syncstate-after-second-restart.json -> pendingCount=0；
+   35-a3-server-tasks-after-second-restart.json -> 仍为 1 条。
+6. server.log 时间线：恢复联网后仅一次创建型 /api/sync/push（22:47:56.590），
+   其后相同 clientOperationId 的重放请求命中幂等返回 duplicate。
+
+判定：自动归零 + 服务端两次查询均恰好 1 条 + 重启不新增 -> 通过。
+
+缺陷结论
+--------
+本卡三条验收范围内未发现必须修复的缺陷；未发现重复入队、队列丢失、草稿丢失或服务端重复落库。
+
+隔离环境无法覆盖、需真机补验的点
+--------------------------------
+1. WebView2 渲染与页面交互：离线预览横幅「离线本地解析，结果待确认」、
+   入队提示「已加入待同步队列，待同步 1 项」、按钮禁用态、小窗 capture.close 收尾，
+   本轮只验证了桥帧与返回值，页面视觉/点击需真机确认（CapturePage.tsx 已 typecheck 通过）。
+2. 进程级重启：A2 在同一测试进程内释放并重建 config/localdb/syncengine 模拟退出重启；
+   托盘退出、单实例互斥（Local\TodoWindowsClient.SingleInstance）、WebView2 数据目录重建需真机复验。
+3. 草稿去抖 400ms 与挂载回填时序：脚本直接调用 capture.saveDraft / capture.getDraft，
+   未覆盖页面输入停止 400ms 后才落盘的时序。
+4. clientOperationId 的页面侧生成与复用：脚本注入固定 id；页面 crypto.randomUUID 生成、
+   失败重试复用、文本/字段修改后作废需真机（含非安全上下文兜底分支）。
+5. 断网形态差异：本轮用终止服务端进程制造 connection refused；网卡禁用、连接超时、5xx
+   等形态下的 offline 判定与 30 秒退避上限需故障注入或真机补验。
+6. 设置页首配流程：脚本直接调用 SaveConnection；设置页填写地址 / 密码、连接测试、
+   首次同步的 UI 路径未覆盖。
+7. 已知限制（卡片 6.3）：离线冷启动仅设置页可达、项目/工作区目录离线为空、
+   小额窗独立登录态未改造，不在本轮隔离复验范围。

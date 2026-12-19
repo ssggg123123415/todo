@@ -1380,6 +1380,12 @@ func (a *App) parseCapture(ctx context.Context, text string) (capture.Result, er
 		}
 		result.Source = "local"
 		result.PendingConfirmation = true
+		// GAP-01 W4：离线按 local_modules 最近投影判定模块可用性，避免入队必然失败的行。
+		result.ModuleEnabled = a.captureModuleEnabled(ctx, result.Module)
+		if !result.ModuleEnabled {
+			result.Complete = false
+			result.Note = "capture.module_disabled"
+		}
 		return result, nil
 	}
 
@@ -1592,7 +1598,8 @@ func mapCaptureError(err error) error {
 	if errors.As(err, &connErr) {
 		return &bridge.Error{Code: connErr.Code, Message: connErr.Message, Err: err}
 	}
-	if errors.Is(err, capture.ErrTextTooLong) || errors.Is(err, capture.ErrTitleTooLong) {
+	if errors.Is(err, capture.ErrTextTooLong) || errors.Is(err, capture.ErrTitleTooLong) ||
+		errors.Is(err, capture.ErrInvalidFields) {
 		return &bridge.Error{Code: "invalid_capture", Message: err.Error(), Err: err}
 	}
 	return &bridge.Error{Code: "capture_failed", Message: "捕获解析失败", Err: err}
@@ -1601,18 +1608,66 @@ func mapCaptureError(err error) error {
 // CaptureCommit 完整且无歧义时写入 sync_queue；否则保留单草稿（AC-FR04-07/11）。
 // selection 用于消歧项目名到具体工作区/项目（CR-007）。
 func (a *App) CaptureCommit(ctx context.Context, text string, selection ...capture.Selection) (any, error) {
-	result, err := a.parseCapture(ctx, text)
-	if err != nil {
-		return nil, mapCaptureError(err)
-	}
-	a.applyCaptureSelection(ctx, &result, firstSelection(selection))
+	return a.CaptureCommitWithOptions(ctx, text, capture.CommitOptions{Selection: firstSelection(selection)})
+}
 
+// CaptureCommitWithOptions 是 capture.commit 的完整实现（GAP-01 W1-W3）：
+// 提供 Fields 时不再重解析文本、不发起网络请求；提供 ClientOperationID 时按该 id 幂等。
+func (a *App) CaptureCommitWithOptions(ctx context.Context, text string, options capture.CommitOptions) (any, error) {
 	pendingCount := func() int {
 		stats, statsErr := a.db.QueueStats(ctx)
 		if statsErr != nil {
 			return 0
 		}
 		return stats.ByState[localdb.StatePending] + stats.ByState[localdb.StateConflict]
+	}
+
+	var result capture.Result
+	var payload capture.TaskCreatePayload
+
+	if options.Fields != nil {
+		fields := *options.Fields
+		a.applyTaskSelection(&fields, options.Selection)
+		built, buildErr := capture.BuildTaskPayload(fields)
+		if buildErr != nil {
+			return nil, mapCaptureError(buildErr)
+		}
+		payload = built
+		enabled := a.captureModuleEnabled(ctx, "tasks")
+		result = capture.Result{
+			Raw:           text,
+			Module:        "tasks",
+			Fields:        fields,
+			Missing:       []string{},
+			Ambiguous:     []capture.Ambiguous{},
+			ModuleEnabled: enabled,
+			Complete:      enabled,
+			Source:        "local",
+		}
+		switch {
+		case !enabled:
+			result.Note = "capture.module_disabled"
+		case fields.ProjectID == nil && fields.ProjectName != nil && strings.TrimSpace(*fields.ProjectName) != "":
+			// 离线无法确认项目唯一性：仍按 D-7 §2.11 保留草稿，不做猜测。
+			result.Complete = false
+			result.Unresolved = []string{"projectName"}
+			result.Note = "capture.local.draft_only"
+		}
+	} else {
+		parsed, parseErr := a.parseCapture(ctx, text)
+		if parseErr != nil {
+			return nil, mapCaptureError(parseErr)
+		}
+		a.applyCaptureSelection(ctx, &parsed, options.Selection)
+		result = parsed
+		if parsed.Complete {
+			built, ok := parsed.TaskPayload()
+			if !ok {
+				result.Complete = false
+			} else {
+				payload = built
+			}
+		}
 	}
 
 	if !result.Complete {
@@ -1629,10 +1684,31 @@ func (a *App) CaptureCommit(ctx context.Context, text string, selection ...captu
 		}, nil
 	}
 
-	payload, ok := result.TaskPayload()
-	if !ok {
-		return map[string]any{"queued": false, "draft": true, "preview": result, "pendingCount": pendingCount()}, nil
+	clientOperationID := strings.TrimSpace(options.ClientOperationID)
+	if clientOperationID != "" {
+		existing, found, queryErr := a.db.OperationByClientOperationID(ctx, clientOperationID)
+		if queryErr != nil {
+			return nil, &bridge.Error{Code: "queue_failed", Message: "查询本地队列失败", Err: queryErr}
+		}
+		if found {
+			// 同一笔提交的重试：返回既有操作摘要，不新增队列行。
+			a.logger.Info("capture deduplicated", "clientOperationId", clientOperationID, "tempId", existing.TempID)
+			return map[string]any{
+				"queued":       true,
+				"duplicate":    true,
+				"preview":      result,
+				"pendingCount": pendingCount(),
+				"operation": map[string]any{
+					"clientOperationId": existing.ClientOperationID,
+					"entityType":        existing.EntityType,
+					"action":            existing.Action,
+					"entityId":          existing.EntityID,
+					"tempId":            existing.TempID,
+				},
+			}, nil
+		}
 	}
+
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, &bridge.Error{Code: "queue_failed", Message: "序列化捕获失败", Err: err}
@@ -1642,9 +1718,12 @@ func (a *App) CaptureCommit(ctx context.Context, text string, selection ...captu
 	if err != nil {
 		return nil, &bridge.Error{Code: "queue_failed", Message: "生成批次标识失败", Err: err}
 	}
-	operationID, err := capture.NewUUID()
-	if err != nil {
-		return nil, &bridge.Error{Code: "queue_failed", Message: "生成操作标识失败", Err: err}
+	operationID := clientOperationID
+	if operationID == "" {
+		operationID, err = capture.NewUUID()
+		if err != nil {
+			return nil, &bridge.Error{Code: "queue_failed", Message: "生成操作标识失败", Err: err}
+		}
 	}
 	tempID, err := capture.NewTempID()
 	if err != nil {
@@ -1693,6 +1772,43 @@ func (a *App) CaptureCommit(ctx context.Context, text string, selection ...captu
 			"tempId":            tempID,
 		},
 	}, nil
+}
+
+// applyTaskSelection 把显式选择的项目/工作区覆盖到确认后的任务字段（GAP-01 W2）。
+func (a *App) applyTaskSelection(fields *capture.TaskFields, selection capture.Selection) {
+	if fields == nil {
+		return
+	}
+	if workspaceID := strings.TrimSpace(selection.WorkspaceID); workspaceID != "" {
+		fields.WorkspaceID = &workspaceID
+	}
+	if projectID := strings.TrimSpace(selection.ProjectID); projectID != "" {
+		fields.ProjectID = &projectID
+	}
+	if fields.ProjectID != nil && strings.TrimSpace(*fields.ProjectID) == "" {
+		fields.ProjectID = nil
+	}
+	if fields.WorkspaceID != nil && strings.TrimSpace(*fields.WorkspaceID) == "" {
+		fields.WorkspaceID = nil
+	}
+}
+
+// captureModuleEnabled 读取 local_modules 最近投影；未知或读取失败按启用处理（GAP-01 W4）。
+func (a *App) captureModuleEnabled(ctx context.Context, module string) bool {
+	if a.db == nil || strings.TrimSpace(module) == "" {
+		return true
+	}
+	enabled, known, err := a.db.ModuleEnabled(ctx, module)
+	if err != nil {
+		if a.logger != nil {
+			a.logger.Warn("read local module state failed", "module", module, "err", err)
+		}
+		return true
+	}
+	if !known {
+		return true
+	}
+	return enabled
 }
 
 func (a *App) CaptureDraft() string {

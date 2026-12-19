@@ -545,6 +545,27 @@ func (d *DB) PendingOperationForEntity(ctx context.Context, entityType, entityID
 	return op, true, nil
 }
 
+// OperationByClientOperationID 按 clientOperationId 查询队列行；用于提交重试幂等（GAP-01 W3）。
+func (d *DB) OperationByClientOperationID(ctx context.Context, clientOperationID string) (Operation, bool, error) {
+	clientOperationID = strings.TrimSpace(clientOperationID)
+	if clientOperationID == "" {
+		return Operation{}, false, nil
+	}
+	row := d.sql.QueryRowContext(ctx, `
+		SELECT `+operationColumns+`
+		FROM sync_queue
+		WHERE client_operation_id = ?
+		LIMIT 1`, clientOperationID)
+	op, err := scanOperation(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Operation{}, false, nil
+	}
+	if err != nil {
+		return Operation{}, false, err
+	}
+	return op, true, nil
+}
+
 // ApplyIDMapping 用服务端正式 id 回填本地任务与依赖该临时 id 的队列行。
 func (d *DB) ApplyIDMapping(ctx context.Context, entityType, tempID, entityID string, version *int64) error {
 	if tempID == "" || entityID == "" || tempID == entityID {

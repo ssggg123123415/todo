@@ -18,6 +18,8 @@ const (
 	maxURLLength      = 2048
 	maxNoticeIDLength = 200
 	maxHotkeyLength   = 100
+	// maxOperationIDLength 限制 capture.commit 可选 clientOperationId 的长度。
+	maxOperationIDLength = 128
 )
 
 // Backend 由应用层实现。
@@ -41,6 +43,7 @@ type Backend interface {
 
 	CaptureParse(ctx context.Context, text string, selection ...capture.Selection) (any, error)
 	CaptureCommit(ctx context.Context, text string, selection ...capture.Selection) (any, error)
+	CaptureCommitWithOptions(ctx context.Context, text string, options capture.CommitOptions) (any, error)
 	CaptureDraft() string
 	SaveCaptureDraft(text string) error
 	ClearCaptureDraft() error
@@ -370,9 +373,19 @@ func (b *Bridge) dispatch(ctx context.Context, req request) (any, *rpcError) {
 
 	case "capture.commit":
 		var params struct {
-			Text        string `json:"text"`
-			ProjectID   string `json:"projectId"`
-			WorkspaceID string `json:"workspaceId"`
+			Text              string  `json:"text"`
+			ProjectID         string  `json:"projectId"`
+			WorkspaceID       string  `json:"workspaceId"`
+			ClientOperationID string  `json:"clientOperationId"`
+			Fields            *struct {
+				Title       string  `json:"title"`
+				DueDate     *string `json:"dueDate"`
+				DueTime     *string `json:"dueTime"`
+				Priority    *string `json:"priority"`
+				ProjectID   *string `json:"projectId"`
+				WorkspaceID *string `json:"workspaceId"`
+				ProjectName *string `json:"projectName"`
+			} `json:"fields"`
 		}
 		if err := decodeParams(req.Params, &params); err != nil {
 			return nil, err
@@ -380,9 +393,32 @@ func (b *Bridge) dispatch(ctx context.Context, req request) (any, *rpcError) {
 		if len([]rune(params.Text)) > capture.MaxTextRunes {
 			return nil, &rpcError{Code: "invalid_params", Message: "捕获文本不能超过 2000 字"}
 		}
-		result, err := b.backend.CaptureCommit(ctx, params.Text, capture.Selection{
-			ProjectID:   params.ProjectID,
-			WorkspaceID: params.WorkspaceID,
+		clientOperationID := strings.TrimSpace(params.ClientOperationID)
+		if len([]rune(clientOperationID)) > maxOperationIDLength {
+			return nil, &rpcError{Code: "invalid_params", Message: "clientOperationId 过长"}
+		}
+		var fields *capture.TaskFields
+		if params.Fields != nil {
+			if len([]rune(strings.TrimSpace(params.Fields.Title))) > capture.MaxTitleRunes {
+				return nil, &rpcError{Code: "invalid_params", Message: "任务标题不能超过 200 字"}
+			}
+			fields = &capture.TaskFields{
+				Title:       params.Fields.Title,
+				DueDate:     params.Fields.DueDate,
+				DueTime:     params.Fields.DueTime,
+				Priority:    params.Fields.Priority,
+				ProjectName: params.Fields.ProjectName,
+				ProjectID:   params.Fields.ProjectID,
+				WorkspaceID: params.Fields.WorkspaceID,
+			}
+		}
+		result, err := b.backend.CaptureCommitWithOptions(ctx, params.Text, capture.CommitOptions{
+			Selection: capture.Selection{
+				ProjectID:   params.ProjectID,
+				WorkspaceID: params.WorkspaceID,
+			},
+			Fields:            fields,
+			ClientOperationID: clientOperationID,
 		})
 		if err != nil {
 			return nil, mapError(err)

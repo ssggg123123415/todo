@@ -3,6 +3,11 @@ import { api, type CaptureCommitResponse } from '../api/endpoints';
 import type { CaptureCommitRequest, CaptureParseResult, TaskPriority } from '../api/types';
 import { Card, PageHeader } from '../components/Card';
 import { useHost } from '../host/HostProvider';
+import type {
+  CaptureCommitFields,
+  CaptureCommitParams,
+  CaptureCommitResult,
+} from '../host/bridge';
 import { t } from '../i18n/messages';
 import { Link } from '../router/RouterProvider';
 import { tasksPath } from '../router/paths';
@@ -13,8 +18,33 @@ import { useAsync } from '../utils/useAsync';
 const PRIORITIES: TaskPriority[] = ['none', 'low', 'medium', 'high'];
 const FINANCE_TYPES = ['expense', 'income'] as const;
 const HEALTH_KINDS = ['meal', 'workout', 'weight'] as const;
-/** Web 草稿按 M-52：sessionStorage，本标签页刷新保留，关闭标签即丢弃。 */
+/**
+ * 草稿分宿主处理（D-7 §2.11）：
+ * - 浏览器模式沿用 M-52 的 sessionStorage，本标签页刷新保留、关闭标签即丢弃；
+ * - 桌面模式改走壳层 capture.getDraft/saveDraft/clearDraft，跨重启保留。
+ */
 const DRAFT_KEY = 'todo.capture.draft.v1';
+const DRAFT_SAVE_DELAY_MS = 400;
+
+/** 桌面桥的解析结果比 REST 多出 source/complete/note 等本地判定字段。 */
+interface CapturePreviewState {
+  raw: string;
+  module: 'tasks' | 'finance' | 'health' | null;
+  fields: FieldMap;
+  missing: string[];
+  ambiguous: Array<{ field: string; options: Array<{ value: string; label: string }> }>;
+  moduleEnabled: boolean;
+  complete?: boolean;
+  source?: string;
+  pendingConfirmation?: boolean;
+  unresolved?: string[];
+  note?: string;
+}
+
+interface Feedback {
+  kind: 'info' | 'warning';
+  text: string;
+}
 
 function readDraft(): string {
   try {
@@ -32,17 +62,98 @@ function readField(fields: FieldMap, key: string): string {
   return String(value);
 }
 
+function normalizeModule(value: unknown): CaptureParseResult['module'] {
+  return value === 'tasks' || value === 'finance' || value === 'health' ? value : null;
+}
+
+function toPreviewState(preview: {
+  raw: string;
+  module: unknown;
+  fields: unknown;
+  missing: string[];
+  ambiguous: Array<{ field: string; options: Array<{ value: string; label: string }> }>;
+  moduleEnabled: boolean;
+  complete?: boolean;
+  source?: string;
+  pendingConfirmation?: boolean;
+  unresolved?: string[];
+  note?: string;
+}): CapturePreviewState {
+  return {
+    raw: preview.raw,
+    module: normalizeModule(preview.module),
+    fields: (preview.fields ?? {}) as FieldMap,
+    missing: preview.missing ?? [],
+    ambiguous: preview.ambiguous ?? [],
+    moduleEnabled: preview.moduleEnabled !== false,
+    complete: preview.complete,
+    source: preview.source,
+    pendingConfirmation: preview.pendingConfirmation,
+    unresolved: preview.unresolved,
+    note: preview.note,
+  };
+}
+
+/** R7：桥错误只有 code/message，code 形态的文案不透出，改为可读兜底。 */
+function bridgeErrorText(error: unknown): string {
+  const message = error instanceof Error ? error.message.trim() : '';
+  if (message && !/^[a-z][a-z0-9_]*$/.test(message)) return message;
+  return t('capture.queueError');
+}
+
+/** R6：一次确认提交一个 worker 侧操作 id；重试复用，文本/字段变更后重新生成。 */
+function newOperationId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // 非安全上下文时退回时间戳随机串。
+  }
+  return `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** R4：只回传确认表单里的任务字段，避免壳层用原文重解析覆盖用户编辑。 */
+function buildBridgeFields(payloadFields: FieldMap): CaptureCommitFields {
+  const optional = (key: string) => {
+    const value = payloadFields[key];
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  };
+  return {
+    title: readField(payloadFields, 'title').trim(),
+    dueDate: optional('dueDate'),
+    dueTime: optional('dueTime'),
+    priority: optional('priority'),
+    projectId: optional('projectId'),
+    workspaceId: optional('workspaceId'),
+    projectName: optional('projectName'),
+  };
+}
+
+/** R7：草稿态的壳层原因映射为可读文案。 */
+function draftReason(response: CaptureCommitResult, source?: string): string {
+  if (response.queued) return '';
+  if (response.error) return response.error;
+  const note = response.preview?.note ?? '';
+  if (note === 'capture.module_disabled') return t('capture.moduleDisabled');
+  if (note === 'capture.local.draft_only' || note === 'capture.local.project_unresolved') {
+    return t('capture.draftOnly');
+  }
+  return source === 'local' ? t('capture.localDraftSaved') : t('capture.draftOnly');
+}
+
 export function CapturePage({ compact = false }: { compact?: boolean }) {
-  const { readOnly, showNotice } = useHost();
+  const { readOnly, showNotice, hostKind, callHost } = useHost();
+  const isDesktop = hostKind !== 'browser';
   const catalogs = useAsync(async () => {
     const [workspaces, projects] = await Promise.all([api.listWorkspaces(), api.listProjects()]);
     return { workspaces: workspaces.items, projects: projects.items };
   }, []);
 
-  const [text, setText] = useState(readDraft);
-  const restoredRef = useRef(false);
+  const [text, setText] = useState<string>(() => (isDesktop ? '' : readDraft()));
+  const [draftReady, setDraftReady] = useState(!isDesktop);
   const [parsing, setParsing] = useState(false);
-  const [parseResult, setParseResult] = useState<CaptureParseResult | null>(null);
+  const [parseResult, setParseResult] = useState<CapturePreviewState | null>(null);
   const [fields, setFields] = useState<FieldMap>({});
   const [projectId, setProjectId] = useState('');
   const [projectRequired, setProjectRequired] = useState(false);
@@ -51,26 +162,79 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
   const [commitError, setCommitError] = useState<unknown>(null);
   const [committing, setCommitting] = useState(false);
   const [committed, setCommitted] = useState<CaptureCommitResponse | null>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const operationIdRef = useRef<string | null>(null);
 
+  // 桌面模式：草稿以壳层 settings.json 的 captureDraft 为唯一来源，挂载时回填。
   useEffect(() => {
+    if (!isDesktop) {
+      if (readDraft()) showNotice('capture.draftRestored', 'info');
+      return;
+    }
+    let cancelled = false;
+    void callHost('capture.getDraft')
+      .then((draft) => {
+        if (cancelled) return;
+        if (draft.text) {
+          setText(draft.text);
+          showNotice('capture.draftRestored', 'info');
+        }
+      })
+      .catch(() => {
+        // 桥不可用时保持空输入，不阻塞捕获。
+      })
+      .finally(() => {
+        if (!cancelled) setDraftReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDesktop, callHost, showNotice]);
+
+  // 浏览器模式：沿用 M-52 的 sessionStorage 行为，不删既有体验。
+  useEffect(() => {
+    if (isDesktop) return;
     try {
       if (text) window.sessionStorage.setItem(DRAFT_KEY, text);
       else window.sessionStorage.removeItem(DRAFT_KEY);
     } catch {
       // 隐私模式或配额不足时草稿仅保留在内存。
     }
-  }, [text]);
+  }, [text, isDesktop]);
 
+  // 桌面模式：文本变更去抖后写入壳层草稿，跨重启保留（R5）。
   useEffect(() => {
-    if (restoredRef.current) return;
-    restoredRef.current = true;
-    if (readDraft()) showNotice('capture.draftRestored', 'info');
-  }, [showNotice]);
+    if (!isDesktop || !draftReady) return;
+    const timer = window.setTimeout(() => {
+      void callHost('capture.saveDraft', { text }).catch(() => {
+        // 草稿落盘失败不阻塞编辑。
+      });
+    }, DRAFT_SAVE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [text, isDesktop, draftReady, callHost]);
+
+  function resetOperationId() {
+    operationIdRef.current = null;
+  }
+
+  function resetForm() {
+    setText('');
+    setParseResult(null);
+    setFields({});
+    setProjectId('');
+    setProjectRequired(false);
+    setFormError(null);
+    setCommitError(null);
+    setParseError(null);
+    resetOperationId();
+  }
 
   function setField(key: string, value: unknown) {
+    resetOperationId();
     setFields((previous) => ({ ...previous, [key]: value }));
     setFormError(null);
     setCommitError(null);
+    setFeedback(null);
   }
 
   async function handleParse(event: FormEvent<HTMLFormElement>) {
@@ -84,9 +248,14 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
     setParseError(null);
     setCommitError(null);
     setCommitted(null);
+    setFeedback(null);
     setFormError(null);
+    resetOperationId();
     try {
-      const result = await api.parseCapture(trimmed);
+      // R1：桌面模式改走壳层 capture.parse，断网时由壳层回落本地解析。
+      const result: CapturePreviewState = isDesktop
+        ? toPreviewState(await callHost('capture.parse', { text: trimmed }))
+        : await api.parseCapture(trimmed);
       const nextFields = { ...((result.fields ?? {}) as FieldMap) };
       setParseResult(result);
       setFields(nextFields);
@@ -163,23 +332,78 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
     setCommitting(true);
     setCommitError(null);
     setFormError(null);
+    setFeedback(null);
+    const module = parseResult.module;
     try {
-      const response = await api.commitCapture({
-        module: parseResult.module,
-        fields: payloadFields as unknown as CaptureCommitRequest['fields'],
-      });
-      setCommitted(response);
-      showNotice('capture.commitSuccess', 'info');
-      setText('');
-      setParseResult(null);
-      setFields({});
-      setProjectId('');
-      setProjectRequired(false);
+      // R3：桌面模式下任务一律经壳层入队；离线（source=local）财务/健康只保留草稿。
+      if (isDesktop && (module === 'tasks' || parseResult.source === 'local')) {
+        await commitViaBridge(module, payloadFields);
+      } else {
+        const response = await api.commitCapture({
+          module,
+          fields: payloadFields as unknown as CaptureCommitRequest['fields'],
+        });
+        setCommitted(response);
+        showNotice('capture.commitSuccess', 'info');
+        resetForm();
+      }
     } catch (error) {
-      setCommitError(error);
+      // R7：桥错误只带 code/message，页面映射为可读文案，不展示原始码。
+      setCommitError(isDesktop ? new Error(bridgeErrorText(error)) : error);
     } finally {
       setCommitting(false);
     }
+  }
+
+  /** 桌面模式提交：R4 回传确认后的字段，R6 复用 clientOperationId，R8 小窗收尾。 */
+  async function commitViaBridge(
+    module: 'tasks' | 'finance' | 'health',
+    payloadFields: FieldMap,
+  ) {
+    let operationId = operationIdRef.current;
+    if (!operationId) {
+      operationId = newOperationId();
+      operationIdRef.current = operationId;
+    }
+    const params: CaptureCommitParams = {
+      text: text.trim(),
+      clientOperationId: operationId,
+    };
+    if (module === 'tasks') {
+      params.fields = buildBridgeFields(payloadFields);
+      if (projectId) params.projectId = projectId;
+    }
+    const response = await callHost('capture.commit', { ...params });
+
+    if (response.queued) {
+      operationIdRef.current = null;
+      setCommitted({
+        entityType: response.operation.entityType,
+        entityId: response.operation.entityId,
+        entity: {},
+      });
+      setFeedback({
+        kind: 'info',
+        text: `${t('capture.queued')}，${t('sync.pending')} ${response.pendingCount} 项`,
+      });
+      void callHost('capture.clearDraft').catch(() => {
+        // 清草稿失败不影响入队结果，下次保存会覆盖。
+      });
+      resetForm();
+      if (compact) {
+        void callHost('capture.close').catch(() => {
+          // 关闭失败保持窗口，用户可手动关闭。
+        });
+      }
+      return;
+    }
+
+    // 草稿态：本次提交作废操作 id，保留窗口与草稿（T4）。
+    operationIdRef.current = null;
+    setFeedback({
+      kind: 'warning',
+      text: `${t('capture.draftSaved')}：${draftReason(response, parseResult?.source)}`,
+    });
   }
 
   const isTask = parseResult?.module === 'tasks';
@@ -277,11 +501,16 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
               onChange={(event) => {
                 setText(event.target.value);
                 setFormError(null);
+                setFeedback(null);
+                // 文本再修改后本次提交的操作 id 作废（R6）。
+                resetOperationId();
               }}
               disabled={parsing}
             />
             {!compact ? (
-              <span className="settings-hint">{t('capture.draftHint')}</span>
+              <span className="settings-hint">
+                {isDesktop ? t('capture.draftHintDesktop') : t('capture.draftHint')}
+              </span>
             ) : null}
           </div>
           {parseError ? (
@@ -306,6 +535,15 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
           </div>
         </form>
       </Card>
+
+      {feedback ? (
+        <div
+          className={`banner banner-${feedback.kind === 'warning' ? 'warning' : 'info'}`}
+          role="status"
+        >
+          {feedback.text}
+        </div>
+      ) : null}
 
       {committed ? (
         <Card title={t('capture.commitSuccess')}>
@@ -339,6 +577,12 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
                     : t('capture.module.unknown')}
             </span>
           </div>
+
+          {parseResult.source === 'local' ? (
+            <div className="banner banner-info" role="status">
+              {t('capture.localPreview')}
+            </div>
+          ) : null}
 
           {parseResult.moduleEnabled === false ? (
             <div className="banner banner-warning" role="alert">
@@ -387,6 +631,8 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
                         setProjectId(event.target.value);
                         setProjectRequired(false);
                         setFormError(null);
+                        setFeedback(null);
+                        resetOperationId();
                       }}
                       disabled={committing || projectOptions.length === 0}
                       aria-invalid={Boolean(formError && projectRequired && !projectId)}
@@ -519,6 +765,8 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
                   setProjectRequired(false);
                   setFormError(null);
                   setCommitError(null);
+                  setFeedback(null);
+                  resetOperationId();
                 }}
               >
                 {t('capture.reparse')}

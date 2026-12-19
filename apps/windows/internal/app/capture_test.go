@@ -100,6 +100,174 @@ func TestCaptureCommitKeepsDraftWhenAmbiguous(t *testing.T) {
 	}
 }
 
+// TestCaptureCommitExplicitFieldsQueuesSubmittedValues 覆盖 GAP-01 W2/W7：
+// 提供 fields 时按用户确认后的字段入队，不再用原文重解析覆盖编辑。
+func TestCaptureCommitExplicitFieldsQueuesSubmittedValues(t *testing.T) {
+	app := newCaptureTestApp(t)
+	ctx := context.Background()
+
+	title := "买牛奶（离线）"
+	dueDate := "2026-12-20"
+	dueTime := "10:00"
+	priority := "high"
+	result, err := app.CaptureCommitWithOptions(ctx, "明天 10:00 买牛奶", capture.CommitOptions{
+		Fields: &capture.TaskFields{
+			Title:    title,
+			DueDate:  &dueDate,
+			DueTime:  &dueTime,
+			Priority: &priority,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CaptureCommitWithOptions() error = %v", err)
+	}
+	body, ok := result.(map[string]any)
+	if !ok || body["queued"] != true {
+		t.Fatalf("unexpected commit result: %+v", result)
+	}
+
+	items, _, err := app.db.ListQueue(ctx, 10, 0)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("queue length = %d, err = %v", len(items), err)
+	}
+	var task capture.TaskCreatePayload
+	if err := json.Unmarshal(items[0].Payload, &task); err != nil {
+		t.Fatalf("payload decode error = %v", err)
+	}
+	if task.Title != title || task.Priority != "high" || task.Status != "active" {
+		t.Fatalf("payload should follow submitted fields: %+v", task)
+	}
+	if task.DueDate == nil || *task.DueDate != dueDate || task.DueTime == nil || *task.DueTime != dueTime {
+		t.Fatalf("due fields should follow submitted fields: %+v", task)
+	}
+	if app.settings.CaptureDraft() != "" {
+		t.Fatalf("draft not cleared after queue: %q", app.settings.CaptureDraft())
+	}
+}
+
+// TestCaptureCommitIsIdempotentByClientOperationID 覆盖 GAP-01 W3/W7：
+// 同一笔提交重试复用同一 clientOperationId，不产生第二条队列行。
+func TestCaptureCommitIsIdempotentByClientOperationID(t *testing.T) {
+	app := newCaptureTestApp(t)
+	ctx := context.Background()
+
+	title := "买牛奶"
+	options := capture.CommitOptions{
+		Fields:            &capture.TaskFields{Title: title},
+		ClientOperationID: "op-fixed-1",
+	}
+	first, err := app.CaptureCommitWithOptions(ctx, "买牛奶", options)
+	if err != nil {
+		t.Fatalf("first commit error = %v", err)
+	}
+	firstBody := first.(map[string]any)
+	if firstBody["queued"] != true || firstBody["duplicate"] != nil {
+		t.Fatalf("unexpected first result: %+v", firstBody)
+	}
+
+	second, err := app.CaptureCommitWithOptions(ctx, "买牛奶", options)
+	if err != nil {
+		t.Fatalf("second commit error = %v", err)
+	}
+	secondBody := second.(map[string]any)
+	if secondBody["queued"] != true || secondBody["duplicate"] != true || secondBody["pendingCount"] != 1 {
+		t.Fatalf("retry should reuse existing operation: %+v", secondBody)
+	}
+
+	items, _, err := app.db.ListQueue(ctx, 10, 0)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("retry must not enqueue twice: %d, err = %v", len(items), err)
+	}
+	if items[0].ClientOperationID != "op-fixed-1" {
+		t.Fatalf("clientOperationId = %q", items[0].ClientOperationID)
+	}
+	firstOp := firstBody["operation"].(map[string]any)
+	secondOp := secondBody["operation"].(map[string]any)
+	if firstOp["tempId"] != secondOp["tempId"] {
+		t.Fatalf("duplicate response should reuse tempId: %+v vs %+v", firstOp, secondOp)
+	}
+}
+
+// TestCaptureCommitFieldsKeepDraftWhenModuleDisabled 覆盖 GAP-01 W4/W7：
+// 本地已知任务模块停用时，显式字段提交只保留草稿。
+func TestCaptureCommitFieldsKeepDraftWhenModuleDisabled(t *testing.T) {
+	app := newCaptureTestApp(t)
+	ctx := context.Background()
+	if err := app.db.UpsertLocalModule(ctx, "tasks", false, time.Now().UTC()); err != nil {
+		t.Fatalf("UpsertLocalModule() error = %v", err)
+	}
+
+	result, err := app.CaptureCommitWithOptions(ctx, "买牛奶", capture.CommitOptions{
+		Fields: &capture.TaskFields{Title: "买牛奶"},
+	})
+	if err != nil {
+		t.Fatalf("CaptureCommitWithOptions() error = %v", err)
+	}
+	body, ok := result.(map[string]any)
+	if !ok || body["queued"] != false || body["draft"] != true {
+		t.Fatalf("disabled module should keep draft: %+v", result)
+	}
+	if app.settings.CaptureDraft() != "买牛奶" {
+		t.Fatalf("draft = %q", app.settings.CaptureDraft())
+	}
+	if count, err := app.db.PendingCount(ctx); err != nil || count != 0 {
+		t.Fatalf("PendingCount() = %d, err = %v", count, err)
+	}
+}
+
+// TestCaptureCommitFieldsKeepDraftWhenProjectUnresolved 覆盖 GAP-01 §三边界：
+// 只有项目名、没有 projectId 时不做离线猜测，保留草稿。
+func TestCaptureCommitFieldsKeepDraftWhenProjectUnresolved(t *testing.T) {
+	app := newCaptureTestApp(t)
+	ctx := context.Background()
+
+	projectName := "课程"
+	result, err := app.CaptureCommitWithOptions(ctx, "#课程 复习", capture.CommitOptions{
+		Fields: &capture.TaskFields{Title: "复习", ProjectName: &projectName},
+	})
+	if err != nil {
+		t.Fatalf("CaptureCommitWithOptions() error = %v", err)
+	}
+	body, ok := result.(map[string]any)
+	if !ok || body["queued"] != false || body["draft"] != true {
+		t.Fatalf("unresolved project should keep draft: %+v", result)
+	}
+	if app.settings.CaptureDraft() != "#课程 复习" {
+		t.Fatalf("draft = %q", app.settings.CaptureDraft())
+	}
+}
+
+// TestCaptureParseLocalUsesLocalModules 覆盖 GAP-01 W4/W7：
+// 离线本地解析按 local_modules 投影标记 moduleEnabled，停用时不入队。
+func TestCaptureParseLocalUsesLocalModules(t *testing.T) {
+	app := newCaptureTestApp(t)
+	ctx := context.Background()
+	if err := app.db.UpsertLocalModule(ctx, "tasks", false, time.Now().UTC()); err != nil {
+		t.Fatalf("UpsertLocalModule() error = %v", err)
+	}
+
+	raw, err := app.CaptureParse(ctx, "明天 19:00 交作业")
+	if err != nil {
+		t.Fatalf("CaptureParse() error = %v", err)
+	}
+	parsed := raw.(capture.Result)
+	if parsed.Source != "local" || parsed.ModuleEnabled || parsed.Complete {
+		t.Fatalf("local parse should mark module disabled: %+v", parsed)
+	}
+
+	committed, err := app.CaptureCommit(ctx, "明天 19:00 交作业")
+	if err != nil {
+		t.Fatalf("CaptureCommit() error = %v", err)
+	}
+	body := committed.(map[string]any)
+	if body["queued"] != false || body["draft"] != true {
+		t.Fatalf("disabled module should keep draft: %+v", body)
+	}
+	if count, err := app.db.PendingCount(ctx); err != nil || count != 0 {
+		t.Fatalf("PendingCount() = %d, err = %v", count, err)
+	}
+}
+
 func TestCaptureParseFallsBackToLocal(t *testing.T) {
 	app := newCaptureTestApp(t)
 

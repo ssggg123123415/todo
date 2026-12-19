@@ -1,0 +1,648 @@
+//go:build windows
+
+// 本文件是 GAP-01 隔离环境复验用的一次性集成脚本，不作为产品代码保留。
+// 它按采集页真实发出的桥帧（capture.parse / capture.saveDraft / capture.getDraft /
+// capture.commit）驱动真实 App + 真实 syncengine + 隔离端口上的真实服务端，
+// 覆盖 A1（离线入队）、A2（重启保留）、A3（恢复联网自动同步且不重复）。
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"todo/windows/internal/bridge"
+	"todo/windows/internal/config"
+	"todo/windows/internal/connection"
+	"todo/windows/internal/credentials"
+	"todo/windows/internal/localdb"
+	"todo/windows/internal/syncengine"
+)
+
+/* ---------- 桥响应记录器 ---------- */
+
+type gap01Response struct {
+	ok      bool
+	result  json.RawMessage
+	code    string
+	message string
+}
+
+type gap01Recorder struct {
+	mu        sync.Mutex
+	responses map[int64]gap01Response
+	events    []string
+}
+
+func newGap01Recorder() *gap01Recorder {
+	return &gap01Recorder{responses: map[int64]gap01Response{}}
+}
+
+func (r *gap01Recorder) SendResponse(id int64, ok bool, result any, code, message string) {
+	var payload json.RawMessage
+	if result != nil {
+		if data, err := json.Marshal(result); err == nil {
+			payload = data
+		}
+	}
+	r.mu.Lock()
+	r.responses[id] = gap01Response{ok: ok, result: payload, code: code, message: message}
+	r.mu.Unlock()
+}
+
+func (r *gap01Recorder) Emit(event string, payload any) {
+	r.mu.Lock()
+	r.events = append(r.events, event)
+	r.mu.Unlock()
+}
+
+func (r *gap01Recorder) wait(t *testing.T, id int64) gap01Response {
+	t.Helper()
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		resp, ok := r.responses[id]
+		r.mu.Unlock()
+		if ok {
+			return resp
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("桥响应超时: id=%d", id)
+	return gap01Response{}
+}
+
+var gap01NextID int64 = 1000
+
+// gap01Call 与页面一样发送 {id,type:"request",method,params} 帧并等待响应。
+func gap01Call(t *testing.T, b *bridge.Bridge, rec *gap01Recorder, method string, params any) map[string]any {
+	t.Helper()
+	gap01NextID++
+	id := gap01NextID
+	frame, err := json.Marshal(map[string]any{
+		"id": id, "type": "request", "method": method, "params": params,
+	})
+	if err != nil {
+		t.Fatalf("编码桥帧失败: %v", err)
+	}
+	b.Handle(string(frame))
+	resp := rec.wait(t, id)
+	if !resp.ok {
+		t.Fatalf("桥调用 %s 失败: code=%s message=%s", method, resp.code, resp.message)
+	}
+	var out map[string]any
+	if len(resp.result) > 0 {
+		if err := json.Unmarshal(resp.result, &out); err != nil {
+			t.Fatalf("解析 %s 响应失败: %v (%s)", method, err, string(resp.result))
+		}
+	}
+	return out
+}
+
+/* ---------- 隔离服务端 ---------- */
+
+type gap01Server struct {
+	cmd  *exec.Cmd
+	log  *os.File
+	addr string
+}
+
+func gap01StartServer(t *testing.T) *gap01Server {
+	t.Helper()
+	exe := os.Getenv("GAP01_API_EXE")
+	addr := os.Getenv("GAP01_API_ADDR")
+	dbPath := os.Getenv("GAP01_API_DB")
+	evidence := os.Getenv("GAP01_EVIDENCE")
+	logFile, err := os.OpenFile(filepath.Join(evidence, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("打开服务端日志失败: %v", err)
+	}
+	cmd := exec.Command(exe)
+	cmd.Env = append(os.Environ(),
+		"TODO_LISTEN_ADDR="+addr,
+		"TODO_DB_PATH="+dbPath,
+		"TODO_MIGRATIONS_DIR="+os.Getenv("GAP01_MIGRATIONS_DIR"),
+		"TODO_OPENAPI_PATH="+os.Getenv("GAP01_OPENAPI_PATH"),
+	)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		t.Fatalf("启动隔离服务端失败: %v", err)
+	}
+	server := &gap01Server{cmd: cmd, log: logFile, addr: addr}
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get("http://" + addr + "/api/bootstrap")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return server
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	server.stop(t)
+	t.Fatalf("隔离服务端未在超时内就绪")
+	return nil
+}
+
+func (s *gap01Server) stop(t *testing.T) {
+	t.Helper()
+	if s == nil || s.cmd == nil {
+		return
+	}
+	_ = s.cmd.Process.Kill()
+	_ = s.cmd.Wait()
+	if s.log != nil {
+		_ = s.log.Close()
+	}
+	s.cmd = nil
+	t.Logf("隔离服务端已停止（模拟断网）")
+}
+
+func gap01Setup(t *testing.T, addr, password string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{
+		"password": password, "confirmPassword": password, "timezone": "Asia/Shanghai",
+	})
+	resp, err := http.Post("http://"+addr+"/api/setup", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("调用 /api/setup 失败: %v", err)
+	}
+	defer resp.Body.Close()
+	payload, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusConflict {
+		t.Fatalf("初始化服务端失败: status=%d body=%s", resp.StatusCode, string(payload))
+	}
+	t.Logf("setup status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(payload)))
+}
+
+/* ---------- 客户端装配 ---------- */
+
+func gap01BuildApp(t *testing.T, dataDir string) (*App, func()) {
+	t.Helper()
+	logger, logFile := newLogger(dataDir)
+	settings, err := config.Open(dataDir)
+	if err != nil {
+		t.Fatalf("config.Open() error = %v", err)
+	}
+	database, err := localdb.Open(filepath.Join(dataDir, "local.db"))
+	if err != nil {
+		t.Fatalf("localdb.Open() error = %v", err)
+	}
+	application := &App{
+		dataDir:    dataDir,
+		logger:     logger,
+		settings:   settings,
+		db:         database,
+		conn:       connection.New(),
+		statusText: "gap01-verify",
+	}
+	application.loadModulesFromDB()
+	gate := newAuthGuard(dataDir, logger)
+	application.auth = gate
+	application.engine = syncengine.New(syncengine.Options{
+		DB:         database,
+		Client:     application.conn,
+		ServerURL:  func() string { return strings.TrimSpace(settings.Snapshot().ServerURL) },
+		Password:   func() (string, error) { return credentials.Load(dataDir) },
+		DeviceKey:  application.loadDeviceKey(),
+		DeviceName: "GAP-01 隔离复验客户端",
+		TokenStore: deviceTokenStore{dir: dataDir},
+		Logger:     logger,
+		Location:   application.captureLocation(),
+		Guard:      gate,
+		OnChange: func(syncengine.Status) {
+			application.loadModulesFromDB()
+			application.refreshSyncStatus()
+		},
+	})
+	cleanup := func() {
+		application.engine.Stop()
+		time.Sleep(200 * time.Millisecond)
+		_ = database.Close()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+	}
+	return application, cleanup
+}
+
+/* ---------- 证据落盘 ---------- */
+
+func gap01Dump(t *testing.T, name string, payload any) {
+	t.Helper()
+	dir := os.Getenv("GAP01_EVIDENCE")
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		t.Fatalf("序列化证据失败: %v", err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("写入证据失败: %v", err)
+	}
+	t.Logf("证据已写入 %s", path)
+}
+
+func gap01QueueDump(t *testing.T, app *App, name string) []map[string]any {
+	t.Helper()
+	items, total, err := app.db.ListQueue(context.Background(), 50, 0)
+	if err != nil {
+		t.Fatalf("ListQueue() error = %v", err)
+	}
+	rows := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		rows = append(rows, map[string]any{
+			"id":                item.ID,
+			"batchId":           item.BatchID,
+			"clientOperationId": item.ClientOperationID,
+			"entityType":        item.EntityType,
+			"action":            item.Action,
+			"entityId":          item.EntityID,
+			"tempId":            item.TempID,
+			"origin":            item.Origin,
+			"state":             item.State,
+			"errorCode":         item.ErrorCode,
+			"errorMessage":      item.ErrorMessage,
+			"payload":           json.RawMessage(item.Payload),
+		})
+	}
+	envelope := map[string]any{"total": total, "items": rows}
+	gap01Dump(t, name, envelope)
+	return rows
+}
+
+func gap01SyncState(t *testing.T, app *App) map[string]any {
+	t.Helper()
+	state, err := app.SyncState(context.Background())
+	if err != nil {
+		t.Fatalf("SyncState() error = %v", err)
+	}
+	return state
+}
+
+func gap01Wait(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("等待超时：%s", desc)
+}
+
+/* ---------- 服务端只读查询 ---------- */
+
+func gap01ServerTasks(t *testing.T, addr, token string) map[string]any {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/api/tasks?scope=all&status=active&limit=100", nil)
+	if err != nil {
+		t.Fatalf("构造任务查询失败: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Api-Version", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("查询服务端任务失败: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("查询服务端任务失败: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("解析任务列表失败: %v", err)
+	}
+	return out
+}
+
+func gap01CountTitle(tasks map[string]any, title string) int {
+	items, _ := tasks["items"].([]any)
+	count := 0
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if item == nil {
+			continue
+		}
+		if value, _ := item["title"].(string); value == title {
+			count++
+		}
+	}
+	return count
+}
+
+/* ---------- 主流程 ---------- */
+
+func TestGAP01IsolatedVerification(t *testing.T) {
+	dataDir := strings.TrimSpace(os.Getenv("GAP01_DATA_DIR"))
+	password := strings.TrimSpace(os.Getenv("GAP01_PASSWORD"))
+	addr := strings.TrimSpace(os.Getenv("GAP01_API_ADDR"))
+	if dataDir == "" || password == "" || addr == "" {
+		t.Fatalf("缺少 GAP01_DATA_DIR / GAP01_PASSWORD / GAP01_API_ADDR")
+	}
+	serverURL := "http://" + addr + "/api"
+	ctx := context.Background()
+	const offlineTitle = "买牛奶（离线）"
+	const draftText = "周末整理书桌"
+
+	server := gap01StartServer(t)
+	gap01Setup(t, addr, password)
+	defer func() { server.stop(t) }()
+
+	/* ----- 前置：连接保存 + 至少成功同步一次 ----- */
+	app, cleanup := gap01BuildApp(t, dataDir)
+	defer func() { cleanup() }()
+	if err := app.SaveConnection(serverURL, password); err != nil {
+		t.Fatalf("SaveConnection() error = %v", err)
+	}
+	app.engine.Start(ctx)
+	gap01Wait(t, 30*time.Second, "首次同步完成（lastSyncedAt 非空）", func() bool {
+		state := gap01SyncState(t, app)
+		return state["lastSyncedAt"] != nil
+	})
+	gap01Dump(t, "10-precondition-syncstate.json", gap01SyncState(t, app))
+
+	rec := newGap01Recorder()
+	br := bridge.New(app)
+	br.SetResponder(rec)
+
+	/* ----- A1 步骤 1：在线解析走服务端 ----- */
+	online := gap01Call(t, br, rec, "capture.parse", map[string]any{"text": "明天 10:00 买牛奶"})
+	gap01Dump(t, "11-a1-parse-online.json", online)
+	if source, _ := online["source"].(string); source != "server" {
+		t.Fatalf("在线解析 source = %v, 期望 server", online["source"])
+	}
+	if module, _ := online["module"].(string); module != "tasks" {
+		t.Fatalf("在线解析 module = %v, 期望 tasks", online["module"])
+	}
+
+	/* ----- A1 步骤 2：停掉隔离服务端（断网） ----- */
+	server.stop(t)
+	app.engine.Wake()
+	gap01Wait(t, 40*time.Second, "同步引擎进入 offline", func() bool {
+		status := app.engine.Status()
+		return status.Offline || status.State == syncengine.StateOffline
+	})
+	gap01Dump(t, "12-a1-engine-status-offline.json", map[string]any{
+		"state":     app.engine.Status().State,
+		"offline":   app.engine.Status().Offline,
+		"lastError": app.engine.Status().LastError,
+	})
+
+	/* ----- A1 步骤 3：离线解析回落本地 ----- */
+	offline := gap01Call(t, br, rec, "capture.parse", map[string]any{"text": "明天 10:00 买牛奶"})
+	gap01Dump(t, "13-a1-parse-offline.json", offline)
+	if source, _ := offline["source"].(string); source != "local" {
+		t.Fatalf("离线解析 source = %v, 期望 local", offline["source"])
+	}
+	if pending, _ := offline["pendingConfirmation"].(bool); !pending {
+		t.Fatalf("离线解析 pendingConfirmation = %v, 期望 true", offline["pendingConfirmation"])
+	}
+	if complete, _ := offline["complete"].(bool); !complete {
+		t.Fatalf("离线解析 complete = %v, 期望 true（完整无歧义任务）", offline["complete"])
+	}
+
+	/* ----- A1 步骤 4：确认表单改标题后经桥提交入队 ----- */
+	gap01Call(t, br, rec, "capture.saveDraft", map[string]any{"text": "明天 10:00 买牛奶"})
+	operationID := fmt.Sprintf("gap01-%d", time.Now().UnixNano())
+	dueDate := time.Now().AddDate(0, 0, 1).Format("2006-01-02")
+	commitParams := map[string]any{
+		"text":              "明天 10:00 买牛奶",
+		"clientOperationId": operationID,
+		"fields": map[string]any{
+			"title":    offlineTitle,
+			"dueDate":  dueDate,
+			"dueTime":  "10:00",
+			"priority": "high",
+		},
+	}
+	committed := gap01Call(t, br, rec, "capture.commit", commitParams)
+	gap01Dump(t, "14-a1-commit.json", committed)
+	if queued, _ := committed["queued"].(bool); !queued {
+		t.Fatalf("离线提交未入队: %+v", committed)
+	}
+	if count, _ := committed["pendingCount"].(float64); count != 1 {
+		t.Fatalf("pendingCount = %v, 期望 1", committed["pendingCount"])
+	}
+	rows := gap01QueueDump(t, app, "17-a1-queue.json")
+	if len(rows) != 1 {
+		t.Fatalf("sync_queue 行数 = %d, 期望 1", len(rows))
+	}
+	if rows[0]["origin"] != "windows_capture" || rows[0]["state"] != localdb.StatePending ||
+		rows[0]["clientOperationId"] != operationID {
+		t.Fatalf("队列行不符: %+v", rows[0])
+	}
+	if draft := app.settings.CaptureDraft(); draft != "" {
+		t.Fatalf("入队后草稿未清空: %q", draft)
+	}
+
+	/* ----- A1 附加：同一 clientOperationId 重试不新增行（R6/W3） ----- */
+	retried := gap01Call(t, br, rec, "capture.commit", commitParams)
+	gap01Dump(t, "15-a1-commit-retry-same-opid.json", retried)
+	if duplicate, _ := retried["duplicate"].(bool); !duplicate {
+		t.Fatalf("同 id 重试未返回 duplicate: %+v", retried)
+	}
+	if count, _ := retried["pendingCount"].(float64); count != 1 {
+		t.Fatalf("重试后 pendingCount = %v, 期望 1", retried["pendingCount"])
+	}
+	if rows = gap01QueueDump(t, app, "18-a1-queue-after-retry.json"); len(rows) != 1 {
+		t.Fatalf("重试后 sync_queue 行数 = %d, 期望 1", len(rows))
+	}
+	stateA1 := gap01SyncState(t, app)
+	gap01Dump(t, "16-a1-syncstate.json", stateA1)
+	if count, _ := stateA1["pendingCount"].(int); count != 1 {
+		t.Fatalf("A1 syncState.pendingCount = %v, 期望 1", stateA1["pendingCount"])
+	}
+	counts, _ := stateA1["counts"].(map[string]any)
+	if failed, _ := counts["failed"].(int); failed != 0 {
+		t.Fatalf("A1 counts.failed = %v, 期望 0", counts["failed"])
+	}
+	queueRow := rows[0]
+
+	/* ----- A2 步骤 1：写入未提交草稿 ----- */
+	gap01Call(t, br, rec, "capture.saveDraft", map[string]any{"text": draftText})
+	gap01Dump(t, "20-a2-settings-before-restart.json", map[string]any{
+		"settingsPath": app.settings.Path(),
+		"captureDraft": app.settings.CaptureDraft(),
+		"serverUrl":    app.settings.Snapshot().ServerURL,
+	})
+
+	/* ----- A2 步骤 2：退出客户端（关闭引擎与本地库） ----- */
+	cleanup()
+
+	/* ----- A2 步骤 3：重启（同一数据目录，仍断网） ----- */
+	app2, cleanup2 := gap01BuildApp(t, dataDir)
+	defer func() { cleanup2() }()
+	app2.engine.Start(ctx)
+	stateA2 := gap01SyncState(t, app2)
+	gap01Dump(t, "21-a2-syncstate-after-restart.json", stateA2)
+	if count, _ := stateA2["pendingCount"].(int); count != 1 {
+		t.Fatalf("重启后 pendingCount = %v, 期望 1（队列未持久化）", stateA2["pendingCount"])
+	}
+	counts2, _ := stateA2["counts"].(map[string]any)
+	if failed, _ := counts2["failed"].(int); failed != 0 {
+		t.Fatalf("重启后 counts.failed = %v, 期望 0", counts2["failed"])
+	}
+	app2Bridge, app2Rec := bridgeWithRecorder(t, app2)
+	draft := gap01Call(t, app2Bridge, app2Rec, "capture.getDraft", map[string]any{})
+	gap01Dump(t, "22-a2-draft-after-restart.json", draft)
+	if text, _ := draft["text"].(string); text != draftText {
+		t.Fatalf("重启后草稿 = %q, 期望 %q", text, draftText)
+	}
+	if rows = gap01QueueDump(t, app2, "24-a2-queue-after-restart.json"); len(rows) != 1 ||
+		rows[0]["clientOperationId"] != operationID {
+		t.Fatalf("重启后队列行不符: %+v", rows)
+	}
+	// 断网状态下引擎会尝试同步并失败，队列必须保持不变。
+	time.Sleep(3 * time.Second)
+	if count := app2.engine.Status(); count.Offline || count.State == syncengine.StateOffline {
+		t.Logf("重启后断网状态: state=%s offline=%v", count.State, count.Offline)
+	}
+	stateA2b := gap01SyncState(t, app2)
+	gap01Dump(t, "23-a2-syncstate-offline-retry.json", stateA2b)
+	if count, _ := stateA2b["pendingCount"].(int); count != 1 {
+		t.Fatalf("断网重试后 pendingCount = %v, 期望仍为 1", stateA2b["pendingCount"])
+	}
+
+	/* ----- A3 步骤 1：恢复服务端，等待自动同步归零（不点重试） ----- */
+	restarted := gap01StartServer(t)
+	defer func() { restarted.stop(t) }()
+	start := time.Now()
+	gap01Wait(t, 75*time.Second, "恢复联网后自动同步归零", func() bool {
+		state := gap01SyncState(t, app2)
+		pending, _ := state["pendingCount"].(int)
+		return pending == 0 && state["lastSyncedAt"] != nil
+	})
+	t.Logf("自动同步耗时 %s", time.Since(start).Round(time.Millisecond))
+	stateA3 := gap01SyncState(t, app2)
+	gap01Dump(t, "30-a3-syncstate-after-auto-sync.json", stateA3)
+	counts3, _ := stateA3["counts"].(map[string]any)
+	if failed, _ := counts3["failed"].(int); failed != 0 {
+		t.Fatalf("同步后 counts.failed = %v, 期望 0", counts3["failed"])
+	}
+	if rows = gap01QueueDump(t, app2, "37-a3-queue-after-auto-sync.json"); len(rows) != 0 {
+		t.Fatalf("同步后本地队列应为空: %+v", rows)
+	}
+
+	/* ----- A3 步骤 3：服务端恰好 1 条 ----- */
+	token, err := credentials.LoadDeviceToken(dataDir)
+	if err != nil || strings.TrimSpace(token) == "" {
+		t.Fatalf("读取设备会话失败: %v", err)
+	}
+	tasks := gap01ServerTasks(t, addr, token)
+	gap01Dump(t, "31-a3-server-tasks.json", tasks)
+	if got := gap01CountTitle(tasks, offlineTitle); got != 1 {
+		t.Fatalf("服务端同标题任务数 = %d, 期望 1", got)
+	}
+	items, _ := tasks["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("服务端任务总数 = %d, 期望 1", len(items))
+	}
+
+	/* ----- A3 附加：用原 clientOperationId 重放推送，服务端应返回 duplicate 且不新增 ----- */
+	replay := gap01ReplayPush(t, addr, token, queueRow)
+	gap01Dump(t, "32-a3-replay-same-clientoperationid.json", replay)
+	results, _ := replay["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("重放结果条数 = %d", len(results))
+	}
+	result, _ := results[0].(map[string]any)
+	if status, _ := result["status"].(string); status != "duplicate" {
+		t.Fatalf("服务端重放状态 = %v, 期望 duplicate", result["status"])
+	}
+	tasksAfterReplay := gap01ServerTasks(t, addr, token)
+	gap01Dump(t, "33-a3-server-tasks-after-replay.json", tasksAfterReplay)
+	if got := gap01CountTitle(tasksAfterReplay, offlineTitle); got != 1 {
+		t.Fatalf("重放后同标题任务数 = %d, 期望 1", got)
+	}
+
+	/* ----- A3 步骤 4：再次重启客户端，不新增 ----- */
+	cleanup2()
+	app3, cleanup3 := gap01BuildApp(t, dataDir)
+	defer func() { cleanup3() }()
+	app3.engine.Start(ctx)
+	gap01Wait(t, 40*time.Second, "再次重启后完成一次同步", func() bool {
+		state := gap01SyncState(t, app3)
+		return state["lastSyncedAt"] != nil
+	})
+	stateA3r := gap01SyncState(t, app3)
+	gap01Dump(t, "34-a3-syncstate-after-second-restart.json", stateA3r)
+	if count, _ := stateA3r["pendingCount"].(int); count != 0 {
+		t.Fatalf("再次重启后 pendingCount = %v, 期望 0", stateA3r["pendingCount"])
+	}
+	if rows = gap01QueueDump(t, app3, "38-a3-queue-after-second-restart.json"); len(rows) != 0 {
+		t.Fatalf("再次重启后本地队列应为空: %+v", rows)
+	}
+	tasksFinal := gap01ServerTasks(t, addr, token)
+	gap01Dump(t, "35-a3-server-tasks-after-second-restart.json", tasksFinal)
+	if got := gap01CountTitle(tasksFinal, offlineTitle); got != 1 {
+		t.Fatalf("再次重启后同标题任务数 = %d, 期望 1", got)
+	}
+
+	/* ----- 草稿在提交前保持不变（A2 步骤 5/6 的桥侧等价断言） ----- */
+	app3Bridge, app3Rec := bridgeWithRecorder(t, app3)
+	draftAgain := gap01Call(t, app3Bridge, app3Rec, "capture.getDraft", map[string]any{})
+	gap01Dump(t, "36-a2-a3-draft-after-second-restart.json", draftAgain)
+	if text, _ := draftAgain["text"].(string); text != draftText {
+		t.Fatalf("二次重启后草稿 = %q, 期望 %q", text, draftText)
+	}
+
+	// 草稿保留断言结束后清空，避免影响后续人工复验。
+	_ = app3.ClearCaptureDraft()
+}
+
+// bridgeWithRecorder 为便捷断言返回一个已挂好记录器的桥。
+func bridgeWithRecorder(t *testing.T, app *App) (*bridge.Bridge, *gap01Recorder) {
+	t.Helper()
+	rec := newGap01Recorder()
+	instance := bridge.New(app)
+	instance.SetResponder(rec)
+	return instance, rec
+}
+
+// gap01ReplayPush 用原队列行的 clientOperationId 重放一次 /sync/push，验证服务端幂等。
+func gap01ReplayPush(t *testing.T, addr, token string, row map[string]any) map[string]any {
+	t.Helper()
+	payload, _ := json.Marshal(row["payload"])
+	request := connection.SyncPushRequest{
+		ClientBatchID: fmt.Sprintf("gap01-replay-%d", time.Now().UnixNano()),
+		Operations: []connection.SyncOperation{{
+			ClientOperationID: row["clientOperationId"].(string),
+			EntityType:        row["entityType"].(string),
+			Action:            row["action"].(string),
+			Origin:            row["origin"].(string),
+			EntityID:          row["entityId"].(string),
+			TempID:            row["tempId"].(string),
+			Payload:           payload,
+		}},
+	}
+	client := connection.New()
+	response, err := client.PushOperations(context.Background(), "http://"+addr+"/api", token, request)
+	if err != nil {
+		t.Fatalf("重放推送失败: %v", err)
+	}
+	data, err := json.Marshal(response)
+	if err != nil {
+		t.Fatalf("序列化重放结果失败: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("解析重放结果失败: %v", err)
+	}
+	return out
+}
