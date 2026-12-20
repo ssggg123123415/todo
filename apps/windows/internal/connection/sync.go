@@ -19,6 +19,10 @@ const (
 	CodeServerError        = "server_error"
 	CodeDeviceAlreadyBound = "device_already_bound"
 	CodeDeviceNotBound     = "device_not_bound"
+	// CodeLocalDataPending 对应设备确认解绑时服务端判定本地仍有未同步内容（409 LOCAL_DATA_PENDING）。
+	CodeLocalDataPending = "local_data_pending"
+	// CodeUnbindNotPending 对应设备确认解绑时不存在待确认的解绑请求（409 UNBIND_NOT_PENDING）。
+	CodeUnbindNotPending = "unbind_not_pending"
 )
 
 // DeviceInfo 对应 GET /device 与 POST /device/bind 的响应体。
@@ -219,6 +223,26 @@ func (c *Client) BindDevice(ctx context.Context, rawURL, token, deviceKey, displ
 	return device, nil
 }
 
+// ConfirmUnbind 以当前会话确认解绑。断言为假或没有待确认请求时返回
+// CodeLocalDataPending / CodeUnbindNotPending，由调用方决定恢复同步与提示。
+func (c *Client) ConfirmUnbind(ctx context.Context, rawURL, token string, localQueueEmpty, draftEmpty bool) error {
+	serverURL, err := NormalizeServerURL(rawURL)
+	if err != nil {
+		return err
+	}
+	status, headers, body, err := c.doAPI(ctx, http.MethodPost, endpoint(serverURL, "/device/unbind-confirmations"), token, map[string]bool{
+		"localQueueEmpty": localQueueEmpty,
+		"draftEmpty":      draftEmpty,
+	})
+	if err != nil {
+		return unreachable(err)
+	}
+	if status != http.StatusNoContent {
+		return syncRequestError(status, headers, body, "确认解绑")
+	}
+	return nil
+}
+
 // PullChanges 拉取增量变更。
 func (c *Client) PullChanges(ctx context.Context, rawURL, token string, sinceSeq int64, limit int) (SyncPullResponse, error) {
 	var result SyncPullResponse
@@ -289,6 +313,10 @@ func syncRequestError(status int, headers http.Header, body []byte, action strin
 			return &Error{Code: CodeDeviceAlreadyBound, Message: firstNonEmpty(message, "设备已被其他会话绑定")}
 		case "DEVICE_NOT_BOUND":
 			return &Error{Code: CodeDeviceNotBound, Message: firstNonEmpty(message, "当前没有已绑定的设备")}
+		case "LOCAL_DATA_PENDING":
+			return &Error{Code: CodeLocalDataPending, Message: firstNonEmpty(message, "本地仍有未同步的数据")}
+		case "UNBIND_NOT_PENDING":
+			return &Error{Code: CodeUnbindNotPending, Message: firstNonEmpty(message, "当前没有待确认的解绑请求")}
 		case "VERSION_CONFLICT":
 			return &Error{Code: CodeConflict, Message: firstNonEmpty(message, "记录已被其他端修改")}
 		default:

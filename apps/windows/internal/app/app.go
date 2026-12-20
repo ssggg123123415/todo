@@ -168,6 +168,8 @@ func Run() error {
 		Logger:     logger,
 		Location:   app.captureLocation(),
 		Guard:      authGate,
+		// 已确认解绑的设备不得再自动登录/绑定（GAP-03 同键重绑会撤销解绑）。
+		DeviceUnbound: func() bool { return settings.Snapshot().DeviceUnbound },
 		OnChange: func(syncengine.Status) {
 			app.loadModulesFromDB()
 			app.refreshSyncStatus()
@@ -706,16 +708,25 @@ func (a *App) SyncState(ctx context.Context) (map[string]any, error) {
 	}
 
 	return map[string]any{
-		"state":        state,
-		"pendingCount": pendingCount,
-		"counts":       counts,
-		"conflict":     conflict,
-		"lastError":    lastError,
-		"authError":    a.authErrorState(),
-		"pullSeq":      meta.PullSeq,
-		"epoch":        meta.Epoch,
-		"lastSyncedAt": lastSyncedAt,
+		"state":         state,
+		"pendingCount":  pendingCount,
+		"counts":        counts,
+		"conflict":      conflict,
+		"lastError":     lastError,
+		"authError":     a.authErrorState(),
+		"pullSeq":       meta.PullSeq,
+		"epoch":         meta.Epoch,
+		"lastSyncedAt":  lastSyncedAt,
+		"deviceUnbound": a.isDeviceUnbound(),
 	}, nil
+}
+
+// isDeviceUnbound 报告本机是否处于已确认解绑状态（持久化在 settings.json）。
+func (a *App) isDeviceUnbound() bool {
+	if a.settings == nil {
+		return false
+	}
+	return a.settings.Snapshot().DeviceUnbound
 }
 
 // authErrorState 把后台认证暂停汇总给界面：区分凭据错误、账号锁定与网络故障。
@@ -870,6 +881,10 @@ func (a *App) SaveConnection(serverURL, password string) error {
 	if err := a.settings.SetConnection(normalized); err != nil {
 		return &bridge.Error{Code: "settings_error", Message: "保存服务地址失败", Err: err}
 	}
+	// 重新保存连接是用户显式重新绑定的入口：清除解绑态，恢复同步后由引擎重新登录并绑定本机。
+	if err := a.settings.SetDeviceUnbound(false); err != nil {
+		return &bridge.Error{Code: "settings_error", Message: "保存解绑状态失败", Err: err}
+	}
 	// 凭据更新是恢复自动登录的明确入口，清除旧凭据版本的暂停。
 	a.authGuard().Clear("credential.updated")
 	a.wakeSync()
@@ -1004,6 +1019,132 @@ func (a *App) loadDeviceKey() string {
 		a.logger.Warn("save device key failed", "err", err)
 	}
 	return key
+}
+
+/* ---------- 设备确认解绑（GAP-04） ---------- */
+
+// ConfirmUnbind 由壳层给出本地队列/草稿的可信断言，再以当前设备会话确认解绑。
+// 任一非空即本地阻断且不发网络请求；成功前先暂停同步，避免解绑吊销会话后的
+// 401 自动重登/重绑（GAP-03 同键重绑 201）把设备立刻绑回去。
+func (a *App) ConfirmUnbind(ctx context.Context) (any, error) {
+	stats, err := a.db.QueueStats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hasDraft := strings.TrimSpace(a.settings.CaptureDraft()) != ""
+	counts := map[string]any{
+		"pending":    stats.ByState[localdb.StatePending],
+		"submitting": stats.ByState[localdb.StateSubmitting],
+		"failed":     stats.ByState[localdb.StateFailed],
+		"conflict":   stats.ByState[localdb.StateConflict],
+		"total":      stats.Total,
+	}
+	// 本地阻断口径与 D-7 §2.12.1 modules.setEnabled 一致：不发请求，数据原样保留。
+	blocked := func() map[string]any {
+		return map[string]any{
+			"confirmed":    false,
+			"blocked":      true,
+			"reason":       "LOCAL_DATA_PENDING",
+			"pendingCount": stats.Total,
+			"counts":       counts,
+			"hasDraft":     hasDraft,
+		}
+	}
+	if stats.Total > 0 || hasDraft {
+		return blocked(), nil
+	}
+
+	serverURL, token, reason := a.deviceSession()
+	if reason != "" {
+		return map[string]any{
+			"confirmed": false,
+			"reason":    reason,
+			"message":   deviceSessionReasonText(reason),
+		}, nil
+	}
+
+	if a.engine != nil {
+		a.engine.Pause()
+	}
+	// 失败一律恢复同步；成功保持暂停并持久化解绑态。
+	resume := func() {
+		if a.engine != nil {
+			a.engine.Resume()
+		}
+		a.emitSyncState()
+	}
+
+	if err := a.conn.ConfirmUnbind(ctx, serverURL, token, true, true); err != nil {
+		resume()
+		connErr := connection.AsError(err)
+		switch connErr.Code {
+		case connection.CodeLocalDataPending:
+			// 服务端否决本地断言：同一积压引导，不展示原始码。
+			return blocked(), nil
+		case connection.CodeUnbindNotPending:
+			return map[string]any{
+				"confirmed": false,
+				"reason":    "UNBIND_NOT_PENDING",
+				"message":   connErr.Message,
+			}, nil
+		default:
+			a.recordAuthFailure(serverURL, "device.confirmUnbind", connErr)
+			return map[string]any{
+				"confirmed": false,
+				"reason":    connErr.Code,
+				"message":   connErr.Message,
+			}, nil
+		}
+	}
+
+	// 204：服务端已吊销该设备全部会话，清本地令牌并保持停止自动同步。
+	if err := credentials.DeleteDeviceToken(a.dataDir); err != nil {
+		a.logger.Warn("delete device token after unbind failed", "err", err)
+	}
+	if err := a.settings.SetDeviceUnbound(true); err != nil {
+		// 服务端已生效；进程内仍保持暂停，但重启后可能重新绑定，必须显式告知用户。
+		a.logger.Error("persist device unbind state failed", "err", err)
+		a.emitSyncState()
+		return map[string]any{
+			"confirmed": true,
+			"warning":   "解绑已在服务端生效，但本地解绑状态保存失败；重启客户端后请先确认是否已解绑",
+		}, nil
+	}
+	a.logger.Info("device unbind confirmed", "serverUrl", serverURL)
+	a.emitSyncState()
+	return map[string]any{"confirmed": true}, nil
+}
+
+// deviceSession 返回确认解绑所需的连接信息与设备会话令牌；reason 非空表示当前不可调用。
+func (a *App) deviceSession() (string, string, string) {
+	serverURL := ""
+	if a.settings != nil {
+		serverURL = strings.TrimSpace(a.settings.Snapshot().ServerURL)
+	}
+	if serverURL == "" {
+		return "", "", "unconfigured"
+	}
+	if a.conn == nil {
+		return "", "", "unavailable"
+	}
+	token, err := credentials.LoadDeviceToken(a.dataDir)
+	if err != nil || strings.TrimSpace(token) == "" {
+		return "", "", "device_session_missing"
+	}
+	return serverURL, token, ""
+}
+
+func deviceSessionReasonText(reason string) string {
+	switch reason {
+	case "unconfigured":
+		return "尚未配置服务连接，无法确认解绑"
+	case "unavailable":
+		return "连接客户端未就绪，暂不能确认解绑"
+	case "device_session_missing":
+		return "本机没有有效的设备会话，请在设置页重新绑定后再确认解绑"
+	default:
+		return "暂不能确认解绑"
+	}
 }
 
 func (a *App) TestConnection(ctx context.Context, serverURL, password string) (any, error) {

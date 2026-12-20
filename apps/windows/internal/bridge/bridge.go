@@ -41,6 +41,9 @@ type Backend interface {
 	Modules(ctx context.Context) (any, error)
 	SetModuleEnabled(ctx context.Context, module string, enabled bool, force ...bool) (any, error)
 
+	// ConfirmUnbind 由壳层给出本地断言后确认解绑（CAP-GAP-14 客户端扩展）。
+	ConfirmUnbind(ctx context.Context) (any, error)
+
 	CaptureParse(ctx context.Context, text string, selection ...capture.Selection) (any, error)
 	CaptureCommit(ctx context.Context, text string, selection ...capture.Selection) (any, error)
 	CaptureCommitWithOptions(ctx context.Context, text string, options capture.CommitOptions) (any, error)
@@ -350,6 +353,14 @@ func (b *Bridge) dispatch(ctx context.Context, req request) (any, *rpcError) {
 		}
 		return result, nil
 
+	case "device.confirmUnbind":
+		// 无参数：本地队列/草稿断言只由壳层给出，页面不得硬传 true（CAP-GAP-14）。
+		result, err := b.backend.ConfirmUnbind(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		return result, nil
+
 	case "capture.parse":
 		var params struct {
 			Text        string `json:"text"`
@@ -373,10 +384,10 @@ func (b *Bridge) dispatch(ctx context.Context, req request) (any, *rpcError) {
 
 	case "capture.commit":
 		var params struct {
-			Text              string  `json:"text"`
-			ProjectID         string  `json:"projectId"`
-			WorkspaceID       string  `json:"workspaceId"`
-			ClientOperationID string  `json:"clientOperationId"`
+			Text              string `json:"text"`
+			ProjectID         string `json:"projectId"`
+			WorkspaceID       string `json:"workspaceId"`
+			ClientOperationID string `json:"clientOperationId"`
 			Fields            *struct {
 				Title       string  `json:"title"`
 				DueDate     *string `json:"dueDate"`

@@ -77,6 +77,8 @@ type Options struct {
 	OnChange   func(Status)
 	// Guard 记录后台认证暂停；收到凭据错误或锁定后同一凭据版本不再自动登录。
 	Guard *authguard.Guard
+	// DeviceUnbound 报告本机是否处于已确认解绑状态；为 true 时不得自动登录/绑定。
+	DeviceUnbound func() bool
 }
 
 // Engine 是单例同步引擎；同一时间只允许一个同步周期。
@@ -94,7 +96,13 @@ type Engine struct {
 	stopOne sync.Once
 	attempt int
 	now     func() time.Time
+
+	pauseMu sync.Mutex
+	paused  bool
 }
+
+// errSyncPaused 表示同步已被显式暂停；调用方不得把它当作网络或服务端故障上报。
+var errSyncPaused = errors.New("同步已暂停")
 
 // New 创建同步引擎。
 func New(opts Options) *Engine {
@@ -135,6 +143,36 @@ func (e *Engine) Wake() {
 	case e.wake <- struct{}{}:
 	default:
 	}
+}
+
+// Pause 暂停同步周期与 401 自动重登/重绑；不动本地队列与草稿。
+// 用于确认解绑前后：解绑会吊销设备会话，若不暂停，下一次 401 会立即重新登录并绑定回来。
+func (e *Engine) Pause() {
+	e.pauseMu.Lock()
+	defer e.pauseMu.Unlock()
+	e.paused = true
+}
+
+// Resume 恢复同步；用户显式重新绑定或确认解绑失败时调用。
+func (e *Engine) Resume() {
+	e.pauseMu.Lock()
+	defer e.pauseMu.Unlock()
+	e.paused = false
+}
+
+// Paused 报告进程内是否处于显式暂停。
+func (e *Engine) Paused() bool {
+	e.pauseMu.Lock()
+	defer e.pauseMu.Unlock()
+	return e.paused
+}
+
+// suspended 统一判定“不得自动登录/绑定”：显式暂停或已持久化解绑态。
+func (e *Engine) suspended() bool {
+	if e.Paused() {
+		return true
+	}
+	return e.opts.DeviceUnbound != nil && e.opts.DeviceUnbound()
 }
 
 // Status 返回当前状态副本。
@@ -189,6 +227,12 @@ func (e *Engine) SyncNow(ctx context.Context) error {
 	e.runMu.Lock()
 	defer e.runMu.Unlock()
 
+	// 确认解绑前后与已解绑态一律不发起同步：避免 401 自动重登把设备重新绑回去。
+	if e.suspended() {
+		e.setStatus(Status{State: StateIdle})
+		return nil
+	}
+
 	serverURL := strings.TrimSpace(e.opts.ServerURL())
 	if serverURL == "" {
 		e.setStatus(Status{State: StateIdle})
@@ -203,14 +247,26 @@ func (e *Engine) SyncNow(ctx context.Context) error {
 	e.setStatus(Status{State: StateSyncing})
 	token, err := e.ensureSession(ctx, serverURL, password)
 	if err != nil {
+		if errors.Is(err, errSyncPaused) {
+			e.setStatus(Status{State: StateIdle})
+			return nil
+		}
 		e.reportError(serverURL, err)
 		return err
 	}
 	if err := e.pushPending(ctx, serverURL, password, &token); err != nil {
+		if errors.Is(err, errSyncPaused) {
+			e.setStatus(Status{State: StateIdle})
+			return nil
+		}
 		e.reportError(serverURL, err)
 		return err
 	}
 	if err := e.pullChanges(ctx, serverURL, password, &token); err != nil {
+		if errors.Is(err, errSyncPaused) {
+			e.setStatus(Status{State: StateIdle})
+			return nil
+		}
 		e.reportError(serverURL, err)
 		return err
 	}
@@ -291,6 +347,9 @@ func (e *Engine) location() *time.Location {
 /* ---------- 设备会话 ---------- */
 
 func (e *Engine) ensureSession(ctx context.Context, serverURL, password string) (string, error) {
+	if e.suspended() {
+		return "", errSyncPaused
+	}
 	if e.opts.TokenStore != nil {
 		token, err := e.opts.TokenStore.Load()
 		if err == nil && strings.TrimSpace(token) != "" {
@@ -353,6 +412,10 @@ func (e *Engine) bindSession(ctx context.Context, serverURL, token string) (stri
 // refreshSession 处理 401：丢弃旧令牌，重新登录并绑定。
 // 拉取或推送中的会话刷新同样受凭据暂停约束，锁定等待期间不叠加登录请求。
 func (e *Engine) refreshSession(ctx context.Context, serverURL, password string) (string, error) {
+	// 401 自动重登/重绑必须服从暂停与已解绑态，否则确认解绑会被立即撤销（GAP-03 同键重绑 201）。
+	if e.suspended() {
+		return "", errSyncPaused
+	}
 	if e.opts.TokenStore != nil {
 		_ = e.opts.TokenStore.Delete()
 	}

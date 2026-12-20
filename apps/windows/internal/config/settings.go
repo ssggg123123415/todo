@@ -31,6 +31,8 @@ type Settings struct {
 	CaptureDraft    string   `json:"captureDraft"`
 	TrayHintShown   bool     `json:"trayHintShown"`
 	ConsumedNotices []string `json:"consumedNotices"`
+	// DeviceUnbound 表示用户已在该设备上确认解绑；为 true 时同步引擎不得自动登录/绑定。
+	DeviceUnbound bool `json:"deviceUnbound"`
 }
 
 type diskSettings struct {
@@ -43,6 +45,7 @@ type diskSettings struct {
 	CaptureDraft    string   `json:"captureDraft"`
 	TrayHintShown   bool     `json:"trayHintShown"`
 	ConsumedNotices []string `json:"consumedNotices"`
+	DeviceUnbound   bool     `json:"deviceUnbound"`
 }
 
 // Defaults 返回首次启动设置：开机自启默认开启（PRD FR-06）。
@@ -109,6 +112,7 @@ func fromDisk(disk diskSettings) Settings {
 		CaptureDraft:    disk.CaptureDraft,
 		TrayHintShown:   disk.TrayHintShown,
 		ConsumedNotices: append([]string(nil), disk.ConsumedNotices...),
+		DeviceUnbound:   disk.DeviceUnbound,
 	}
 	if disk.Autostart != nil {
 		settings.Autostart = *disk.Autostart
@@ -219,6 +223,7 @@ func writeSettings(pathName string, settings Settings) error {
 		CaptureDraft:    settings.CaptureDraft,
 		TrayHintShown:   settings.TrayHintShown,
 		ConsumedNotices: settings.ConsumedNotices,
+		DeviceUnbound:   settings.DeviceUnbound,
 	}
 	data, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {
@@ -292,6 +297,14 @@ func (s *Store) SetCaptureDraft(text string) error {
 func (s *Store) ClearCaptureDraft() error {
 	return s.Update(func(settings *Settings) error {
 		settings.CaptureDraft = ""
+		return nil
+	})
+}
+
+// SetDeviceUnbound 持久化解绑态：true 时同步引擎不得自动登录/绑定，直到用户显式重新绑定。
+func (s *Store) SetDeviceUnbound(unbound bool) error {
+	return s.Update(func(settings *Settings) error {
+		settings.DeviceUnbound = unbound
 		return nil
 	})
 }

@@ -9,6 +9,7 @@ import { ErrorState, LoadingState } from '../components/states';
 import type {
   ConnectionErrorCode,
   ConnectionTestResult,
+  DeviceConfirmUnbindResult,
   ModuleListResult,
   SettingsSnapshot,
 } from '../host/bridge';
@@ -69,6 +70,9 @@ export function SettingsPage() {
   const [timezoneError, setTimezoneError] = useState<string | null>(null);
   const [deviceBusy, setDeviceBusy] = useState(false);
   const [deviceError, setDeviceError] = useState<unknown>(null);
+  const [deviceActionError, setDeviceActionError] = useState<string | null>(null);
+  const [deviceNotice, setDeviceNotice] = useState<string | null>(null);
+  const [confirmBlocked, setConfirmBlocked] = useState<DeviceConfirmUnbindResult | null>(null);
   const [connection, setConnection] = useState<SettingsSnapshot | null>(null);
   const [connectionLoading, setConnectionLoading] = useState(false);
   const [connectionLoadError, setConnectionLoadError] = useState<string | null>(null);
@@ -247,6 +251,8 @@ export function SettingsPage() {
     if (!window.confirm(t('settings.requestUnbindConfirm'))) return;
     setDeviceBusy(true);
     setDeviceError(null);
+    setDeviceActionError(null);
+    setDeviceNotice(null);
     try {
       await api.requestUnbind();
       device.reload();
@@ -260,11 +266,73 @@ export function SettingsPage() {
   async function handleCancelUnbind() {
     setDeviceBusy(true);
     setDeviceError(null);
+    setDeviceActionError(null);
+    setConfirmBlocked(null);
     try {
       await api.cancelUnbind();
       device.reload();
     } catch (error) {
       setDeviceError(error);
+    } finally {
+      setDeviceBusy(false);
+    }
+  }
+
+  // GAP-04：确认解绑。本地队列/草稿断言只由壳层给出，页面不传任何布尔值。
+  async function handleConfirmUnbind() {
+    if (!isDesktop) return;
+    if (!window.confirm(t('settings.confirmUnbindConfirm'))) return;
+    setDeviceBusy(true);
+    setDeviceError(null);
+    setDeviceActionError(null);
+    setDeviceNotice(null);
+    setConfirmBlocked(null);
+    try {
+      const result = await callHost('device.confirmUnbind');
+      if (result.confirmed) {
+        setDeviceNotice(result.warning ?? t('settings.unbindSucceeded'));
+        device.reload();
+        return;
+      }
+      if (result.blocked || result.reason === 'LOCAL_DATA_PENDING') {
+        setConfirmBlocked(result);
+        return;
+      }
+      if (result.reason === 'UNBIND_NOT_PENDING') {
+        setDeviceNotice(t('settings.unbindStale'));
+        device.reload();
+        return;
+      }
+      setDeviceActionError(result.message ?? t('settings.unbindFailed'));
+    } catch (error) {
+      // 网络错误保留入口，可直接重试。
+      setDeviceActionError(errorMessage(error));
+    } finally {
+      setDeviceBusy(false);
+    }
+  }
+
+  // 重新绑定本机：重新保存连接会清除壳层解绑态并恢复自动同步。
+  async function handleRebindDevice() {
+    const url = (connection?.serverUrl ?? serverUrl).trim();
+    if (!url) {
+      scrollToConnection();
+      return;
+    }
+    setDeviceBusy(true);
+    setDeviceError(null);
+    setDeviceActionError(null);
+    setConfirmBlocked(null);
+    try {
+      await callHost(
+        'settings.saveConnection',
+        password ? { serverUrl: url, password } : { serverUrl: url },
+      );
+      setPassword('');
+      setDeviceNotice(t('settings.rebindRequested'));
+      device.reload();
+    } catch (error) {
+      setDeviceActionError(errorMessage(error));
     } finally {
       setDeviceBusy(false);
     }
@@ -552,7 +620,22 @@ export function SettingsPage() {
           </div>
         ) : null}
         {!device.loading && !device.error && device.data === null ? (
-          <p className="muted">{t('settings.deviceUnbound')}</p>
+          <>
+            <p className="muted">{t('settings.deviceUnbound')}</p>
+            {isDesktop ? (
+              <div className="form-actions" style={{ marginTop: 'var(--space-2)' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void handleRebindDevice()}
+                  disabled={readOnly || deviceBusy}
+                >
+                  {t('settings.rebindDevice')}
+                </button>
+                <span className="inline-note">{t('settings.rebindHint')}</span>
+              </div>
+            ) : null}
+          </>
         ) : null}
         {device.data ? (
           <>
@@ -584,20 +667,95 @@ export function SettingsPage() {
                 </button>
               ) : null}
               {device.data.status === 'pending_unbind' ? (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => void handleCancelUnbind()}
-                  disabled={readOnly || deviceBusy}
-                >
-                  {t('settings.cancelUnbind')}
-                </button>
+                <>
+                  {isDesktop ? (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => void handleConfirmUnbind()}
+                      disabled={readOnly || deviceBusy}
+                    >
+                      {deviceBusy
+                        ? t('settings.confirmUnbindBusy')
+                        : t('settings.confirmUnbind')}
+                    </button>
+                  ) : (
+                    <span className="inline-note">{t('settings.confirmUnbindDesktopOnly')}</span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void handleCancelUnbind()}
+                    disabled={readOnly || deviceBusy}
+                  >
+                    {t('settings.cancelUnbind')}
+                  </button>
+                </>
               ) : null}
               {device.data.status === 'pending_unbind' ? (
                 <span className="inline-note">{t('settings.unbindPendingHint')}</span>
               ) : null}
             </div>
           </>
+        ) : null}
+
+        {confirmBlocked ? (
+          <div className="banner banner-warning" role="status" style={{ marginTop: 'var(--space-3)' }}>
+            <div>
+              <div>{t('settings.unbindBlockedTitle')}</div>
+              <div className="inline-note">
+                {[
+                  t('settings.unbindBlockedPending').replace(
+                    '{count}',
+                    String(
+                      (confirmBlocked.counts?.pending ?? 0) + (confirmBlocked.counts?.conflict ?? 0),
+                    ),
+                  ),
+                  (confirmBlocked.counts?.failed ?? 0) > 0
+                    ? t('settings.unbindBlockedFailed').replace(
+                        '{count}',
+                        String(confirmBlocked.counts?.failed ?? 0),
+                      )
+                    : '',
+                  confirmBlocked.hasDraft ? t('settings.unbindBlockedDraft') : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+              <div className="form-actions" style={{ marginTop: 'var(--space-2)' }}>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void retrySync()}>
+                  {t('settings.unbindBlockedSyncNow')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => navigate('/capture')}
+                >
+                  {t('settings.unbindBlockedOpenDraft')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => void handleCancelUnbind()}
+                  disabled={readOnly || deviceBusy}
+                >
+                  {t('settings.unbindBlockedCancel')}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {deviceNotice ? (
+          <div className="banner banner-info" role="status" style={{ marginTop: 'var(--space-3)' }}>
+            {deviceNotice}
+          </div>
+        ) : null}
+
+        {deviceActionError ? (
+          <div className="banner banner-error" role="alert" style={{ marginTop: 'var(--space-3)' }}>
+            {deviceActionError}
+          </div>
         ) : null}
         </Card>
       </div>
@@ -693,7 +851,11 @@ export function SettingsPage() {
                 <span className="kv-key">
                   {syncDisplay.paused ? t('settings.syncStatePaused') : t('settings.syncState')}
                 </span>
-                <span className="kv-value">{syncStatusLabel(syncDisplay)}</span>
+                <span className="kv-value">
+                  {syncState.deviceUnbound
+                    ? t('settings.syncStateUnbound')
+                    : syncStatusLabel(syncDisplay)}
+                </span>
                 <span className="kv-key">{t('settings.pendingCount')}</span>
                 <span className="kv-value">{syncState.pendingCount}</span>
                 <span className="kv-key">{t('settings.pullSeq')}</span>
@@ -703,6 +865,11 @@ export function SettingsPage() {
                 <span className="kv-key">{t('settings.lastSyncedAt')}</span>
                 <span className="kv-value">{formatDateTime(syncState.lastSyncedAt)}</span>
               </div>
+              {syncState.deviceUnbound ? (
+                <div className="banner banner-info" role="status" style={{ marginTop: 'var(--space-3)' }}>
+                  {t('settings.syncUnboundHint')}
+                </div>
+              ) : null}
               {authErrorText ? (
                 <div
                   className="banner banner-error"

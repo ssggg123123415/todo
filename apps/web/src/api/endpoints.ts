@@ -313,6 +313,19 @@ export const api = {
     });
   },
 
+  /**
+   * GAP-04：确认解绑。正式入口走壳层 `device.confirmUnbind`（本地队列/草稿由壳层断言），
+   * 这里仅供 mock/调试；页面不得在浏览器模式传 localQueueEmpty:true 硬闯。
+   */
+  confirmUnbind(localQueueEmpty: boolean, draftEmpty: boolean): Promise<void> {
+    return getApiClient().request<void>({
+      method: 'POST',
+      path: '/device/unbind-confirmations',
+      body: { localQueueEmpty, draftEmpty },
+      idempotencyKey: newIdempotencyKey(),
+    });
+  },
+
   // FR-10 MCP 凭据
   listCredentials(): Promise<{ items: Credential[] }> {
     return getApiClient().request<{ items: Credential[] }>({

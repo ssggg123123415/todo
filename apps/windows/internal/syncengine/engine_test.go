@@ -258,6 +258,58 @@ func enqueueUpdate(t *testing.T, db *localdb.DB, opID, taskID string, baseVersio
 	}
 }
 
+// 确认解绑期间与持久化解绑态下，引擎都不得自动登录或绑定，否则 GAP-03 的同键重绑会撤销解绑。
+func TestPauseSkipsLoginAndBind(t *testing.T) {
+	api := &fakeAPI{}
+	engine, db := newTestEngine(t, api)
+	ctx := context.Background()
+
+	engine.Pause()
+	if err := engine.SyncNow(ctx); err != nil {
+		t.Fatalf("SyncNow() while paused error = %v", err)
+	}
+	if hits := api.loginHits(); hits != 0 {
+		t.Fatalf("paused engine must not login, hits = %d", hits)
+	}
+	if count, _ := db.PendingCount(ctx); count != 0 {
+		t.Fatalf("paused engine must not touch queue, count = %d", count)
+	}
+
+	engine.Resume()
+	if err := engine.SyncNow(ctx); err != nil {
+		t.Fatalf("SyncNow() after resume error = %v", err)
+	}
+	if hits := api.loginHits(); hits == 0 {
+		t.Fatal("resumed engine should login")
+	}
+}
+
+func TestDeviceUnboundSkipsLoginAndBind(t *testing.T) {
+	api := &fakeAPI{}
+	engine, _ := newTestEngine(t, api)
+	unbound := true
+	engine.opts.DeviceUnbound = func() bool { return unbound }
+
+	if err := engine.SyncNow(context.Background()); err != nil {
+		t.Fatalf("SyncNow() with deviceUnbound error = %v", err)
+	}
+	if hits := api.loginHits(); hits != 0 {
+		t.Fatalf("unbound device must not login, hits = %d", hits)
+	}
+	if state := engine.Status().State; state != StateIdle {
+		t.Fatalf("status = %q, want %q", state, StateIdle)
+	}
+
+	// 用户显式重新绑定后恢复自动登录。
+	unbound = false
+	if err := engine.SyncNow(context.Background()); err != nil {
+		t.Fatalf("SyncNow() after rebind error = %v", err)
+	}
+	if hits := api.loginHits(); hits == 0 {
+		t.Fatal("rebound device should login again")
+	}
+}
+
 func TestPushAppliesAndBackfillsTempID(t *testing.T) {
 	api := &fakeAPI{}
 	api.pushFn = func(request connection.SyncPushRequest) connection.SyncPushResponse {

@@ -141,6 +141,18 @@ D-7 §2.4 的 `capture.commit` 只定义入参 `{text}`，无法表达用户在�
 
 > 编号说明：本卡原定登记为 CAP-GAP-12，该编号已被「未初始化错误码与认证暂停（GAP-06）」占用，故本条按顺序登记为 CAP-GAP-13。
 
+### CAP-GAP-14 确认解绑桥命令与已解绑态（GAP-04）
+
+D-7 未定义设备确认解绑的桥命令，设置页无法自行给出 `localQueueEmpty` / `draftEmpty` 的可信断言；服务端 `POST /device/unbind-confirmations`（openapi `confirmUnbind`）要求旧客户端断言本地队列与草稿。客户端处理（**仅登记，不改冻结契约**）：
+
+- 新增桥命令 `device.confirmUnbind`（无参数），返回 `{confirmed:true}`（本地解绑态保存失败时另带 `warning`）；本地或服务端判定有积压时返回 `{confirmed:false, blocked:true, reason:"LOCAL_DATA_PENDING", pendingCount, counts, hasDraft}`，其中 `counts` 固定为 `{pending, submitting, failed, conflict, total}`，`pendingCount` 为本地排队总行数；其余失败返回 `{confirmed:false, reason, message}`（`reason` 取连接层错误码，409 待确认请求缺失时为 `UNBIND_NOT_PENDING`）。
+- 断言只由壳层读取 `sync_queue` 与 `settings.json` 的 `captureDraft` 得出，页面不得传布尔值；阻塞口径与 D-7 §2.12.1 `modules.setEnabled` 一致：不发起网络请求、不删除队列行或草稿。
+- 确认解绑前先暂停同步周期与 401 自动重登/重绑，成功后删除本地设备令牌并持久化 `settings.json` 的 `deviceUnbound=true`，重启后引擎仍不自动登录/绑定。原因是 GAP-03 同键重绑返回 201，若不暂停，解绑吊销会话后的 401 刷新会把设备立即重新绑回去。失败（409/401/网络错误）恢复原同步行为。
+- 解绑态未在 D-7 中定义：`sync.getState` 增加可选字段 `deviceUnbound`（布尔），仅用于设置页展示「已解绑」，不改变六态语义与 `pendingCount` 口径。
+- 不新增“明确放弃积压后解绑”能力：服务端无对应接口，客户端不做伪断言、不先删本地数据再解绑。
+- D-5 权限矩阵写 `POST /device/unbind-confirmations`「仅旧设备会话可调用」，而服务端当前只校验已认证会话、不校验是否为该设备会话。本轮只登记该不一致，不修改 D-5 / OpenAPI / 服务端行为，待契约方裁定。
+- 服务端只接收客户端断言、无法反向校验本地积压：隔离实例实测 `{localQueueEmpty:true, draftEmpty:true}` 返回 204，任一为 false 返回 409 `LOCAL_DATA_PENDING`。派工卡 B2 步骤 5「两布尔均为 true 仍返回 409」与当前服务端实现不符，客户端本地阻断才是积压的唯一实际防线（本轮不修改服务端）。
+
 ## 三、实现说明（非缺口）
 
 - `settings.testConnection` 不写入设置；`setAutostart/setHotkey` 失败以结果对象返回，不抛 RPC 异常。

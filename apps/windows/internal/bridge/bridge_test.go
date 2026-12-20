@@ -119,6 +119,10 @@ func (f *fakeBackend) SetModuleEnabled(_ context.Context, module string, enabled
 	return map[string]any{"applied": true, "items": []any{}}, nil
 }
 
+func (f *fakeBackend) ConfirmUnbind(context.Context) (any, error) {
+	return map[string]any{"confirmed": true}, nil
+}
+
 type response struct {
 	id      int64
 	ok      bool
@@ -354,6 +358,20 @@ func TestModulesCommands(t *testing.T) {
 	got = waitResponse(t, responder)
 	if got.ok || got.code != "invalid_params" {
 		t.Fatalf("unknown module should be rejected: %+v", got)
+	}
+}
+
+func TestDeviceConfirmUnbindCommand(t *testing.T) {
+	bridge, _, responder := newTestBridge(t)
+
+	bridge.Handle(`{"id":1,"type":"request","method":"device.confirmUnbind","params":{}}`)
+	got := waitResponse(t, responder)
+	if !got.ok {
+		t.Fatalf("unexpected response: %+v", got)
+	}
+	result, ok := got.result.(map[string]any)
+	if !ok || result["confirmed"] != true {
+		t.Fatalf("unexpected result: %+v", got.result)
 	}
 }
 

@@ -57,6 +57,8 @@ export interface SyncState {
   pullSeq: number;
   epoch: number;
   lastSyncedAt: string | null;
+  /** GAP-04：本机已确认解绑并停止自动同步（客户端扩展字段，非 D-7）。 */
+  deviceUnbound?: boolean;
 }
 
 /** D-7 §2.7 */
@@ -127,6 +129,29 @@ export interface ModuleSetResult {
   pendingCount?: number;
   hasDraft?: boolean;
   items: ModuleItemState[];
+}
+
+/** GAP-04：确认解绑的本地断言结果（客户端扩展，非 D-7）。 */
+export interface DeviceUnbindCounts {
+  pending: number;
+  submitting: number;
+  failed: number;
+  conflict: number;
+  total: number;
+}
+
+export interface DeviceConfirmUnbindResult {
+  confirmed: boolean;
+  /** true 表示本地队列/草稿非空或服务端否决断言，未发起或未完成解绑。 */
+  blocked?: boolean;
+  reason?: string;
+  message?: string;
+  /** 阻断时的本地排队总数（pending + submitting + failed + conflict）。 */
+  pendingCount?: number;
+  counts?: DeviceUnbindCounts;
+  hasDraft?: boolean;
+  /** 解绑已生效但本地解绑状态保存失败时的提示。 */
+  warning?: string;
 }
 
 /** D-7 §2.4 capture.parse：ParserOutput 加本地判定字段 */
@@ -214,6 +239,7 @@ export interface HostMethodMap {
   'settings.setHotkey': { hotkey: string; active: boolean; error?: string };
   'modules.list': ModuleListResult;
   'modules.setEnabled': ModuleSetResult;
+  'device.confirmUnbind': DeviceConfirmUnbindResult;
 }
 
 export type HostMethod = keyof HostMethodMap;
