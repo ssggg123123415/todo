@@ -1,0 +1,16 @@
+# 用例③客户端侧：服务端 409 LOCAL_DATA_PENDING 时壳层返回 blocked 并恢复同步
+baselineCommit: 1afb196
+startedAt: 2026-12-20 19:23:19 +08:00
+server: http://127.0.0.1:18090
+tempDb: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+客户端取证目录: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\client
+
+
+$ go test ./internal/app -run '^TestGAP04EvidenceCase3ServerRejectionMapping$' -v -count=1   # 断言 blocked=true、不持久化解绑态
+=== RUN   TestGAP04EvidenceCase3ServerRejectionMapping
+    gap04_evidence_test.go:216: GAP04_EVIDENCE case3-client-mapping {"deviceUnbound":false,"enginePaused":false,"requestBody":{"draftEmpty":true,"localQueueEmpty":true},"result":{"blocked":true,"confirmed":false,"counts":{"conflict":0,"failed":0,"pending":0,"submitting":0,"total":0},"hasDraft":false,"pendingCount":0,"reason":"LOCAL_DATA_PENDING"},"serverHits":1}
+--- PASS: TestGAP04EvidenceCase3ServerRejectionMapping (0.05s)
+PASS
+ok  	todo/windows/internal/app	0.234s
+
+ASSERT [PASS] 客户端壳层取证 ^TestGAP04EvidenceCase3ServerRejectionMapping$ :: go test exit=0

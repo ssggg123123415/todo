@@ -72,3 +72,5 @@ tmp/
 docs/qa/evidence/
 *.zip
 *.log
+# 验收证据日志纳入版本库（单个文件均 < 1MB），便于源码 / 包 / 验收记录对应
+!evidence/**/*.log

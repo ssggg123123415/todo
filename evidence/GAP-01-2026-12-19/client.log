@@ -1,0 +1,3 @@
+time=2026-12-19T22:47:50.236+08:00 level=WARN msg="capture parse fallback to local" code=unreachable err="无法连接，请检查服务地址或服务状态：Post \"http://127.0.0.1:18090/api/auth/login\": dial tcp 127.0.0.1:18090: connectex: No connection could be made because the target machine actively refused it."
+time=2026-12-19T22:47:50.301+08:00 level=INFO msg="capture queued" clientOperationId=gap01-1797691670298467400 tempId=tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353
+time=2026-12-19T22:47:50.320+08:00 level=INFO msg="capture deduplicated" clientOperationId=gap01-1797691670298467400 tempId=tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353

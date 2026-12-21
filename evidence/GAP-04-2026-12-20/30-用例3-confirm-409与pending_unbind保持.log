@@ -1,0 +1,41 @@
+# 用例③：断言 false 的 confirm 返回 409 LOCAL_DATA_PENDING，设备仍 pending_unbind
+baselineCommit: 1afb196
+startedAt: 2026-12-20 19:23:19 +08:00
+server: http://127.0.0.1:18090
+tempDb: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+客户端取证目录: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\client
+
+
+### case3-01 confirm localQueueEmpty=false draftEmpty=false
+TIME     2026-12-20 19:23:28.749
+REQUEST  POST http://127.0.0.1:18090/api/device/unbind-confirmations
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted); Content-Type: application/json
+BODY     {"draftEmpty":false,"localQueueEmpty":false}
+RESPONSE 409
+BODY     {"code":"LOCAL_DATA_PENDING","message":"local queue or draft is not empty"}
+
+ASSERT [PASS] 断言 false 的 confirm 返回 409 :: status=409 body={"code":"LOCAL_DATA_PENDING","message":"local queue or draft is not empty"}
+
+ASSERT [PASS] 错误码为 LOCAL_DATA_PENDING :: code=LOCAL_DATA_PENDING
+
+### case3-02 GET /api/device（409 后）
+TIME     2026-12-20 19:23:28.778
+REQUEST  GET http://127.0.0.1:18090/api/device
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted)
+BODY     <empty>
+RESPONSE 200
+BODY     {"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"pending_unbind","boundAt":"2026-12-20T11:23:26Z","unbindRequestedAt":"2026-12-20T11:23:27Z"}
+
+ASSERT [PASS] 409 后设备仍为 pending_unbind :: status=200 deviceStatus=pending_unbind
+
+$ go run ./cmd/gap04-query case3-after-409
+=== case3-after-409 ===
+dbPath: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+
+[device_binding] id | display_name | status | active_slot | bound_at | unbind_requested_at | unbound_at | release_reason
+a3b9cea44e22dff168f21b6641dd0e71 | GAP04-PC-A | pending_unbind | 1 | 2026-12-20T11:23:26Z | 2026-12-20T11:23:27Z | NULL | NULL
+
+[session] id | device_id | created_at | last_seen_at | revoked_at | revoke_reason
+fe7bc93c0af8635459754f6098c88b8c | a3b9cea44e22dff168f21b6641dd0e71 | 2026-12-20T11:23:26Z | 2026-12-20T11:23:28Z | NULL | NULL
+
+ASSERT [PASS] 设备绑定表/会话表查询 case3-after-409 :: go run exit=0

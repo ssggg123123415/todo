@@ -1,0 +1,29 @@
+# 用例④：队列/草稿为空的客户端以 true/true 断言确认解绑，服务端 204，解绑态持久化
+baselineCommit: 1afb196
+startedAt: 2026-12-20 19:23:19 +08:00
+server: http://127.0.0.1:18090
+tempDb: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+客户端取证目录: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\client
+
+
+$ go test ./internal/app -run '^TestGAP04EvidenceCase4ConfirmSuccess$' -v -count=1   # 真实隔离服务端；断言 confirmed=true、token 删除、deviceUnbound=true、enginePaused=true
+=== RUN   TestGAP04EvidenceCase4ConfirmSuccess
+    gap04_evidence_test.go:254: GAP04_EVIDENCE case4-client-before-confirm {"deviceUnbound":false,"draft":"","enginePaused":false,"queueStats":{"total":0,"byState":{"conflict":0,"failed":0,"pending":0,"submitting":0}},"serverUrl":"http://127.0.0.1:18090/api","settings":"{\n  \"serverUrl\": \"http://127.0.0.1:18090/api\",\n  \"autostart\": true,\n  \"hotkey\": \"Ctrl+Alt+Space\",\n  \"basePath\": \"/app\",\n  \"locale\": \"zh-CN\",\n  \"timezone\": \"\",\n  \"captureDraft\": \"\",\n  \"trayHintShown\": false,\n  \"consumedNotices\": [],\n  \"deviceUnbound\": false\n}\n","tokenPresent":true}
+    gap04_evidence_test.go:270: GAP04_EVIDENCE case4-client-after-confirm {"deviceUnbound":true,"enginePaused":true,"result":{"confirmed":true},"settings":"{\n  \"serverUrl\": \"http://127.0.0.1:18090/api\",\n  \"autostart\": true,\n  \"hotkey\": \"Ctrl+Alt+Space\",\n  \"basePath\": \"/app\",\n  \"locale\": \"zh-CN\",\n  \"timezone\": \"\",\n  \"captureDraft\": \"\",\n  \"trayHintShown\": false,\n  \"consumedNotices\": [],\n  \"deviceUnbound\": true\n}\n","tokenPresent":false}
+--- PASS: TestGAP04EvidenceCase4ConfirmSuccess (0.09s)
+PASS
+ok  	todo/windows/internal/app	0.273s
+
+ASSERT [PASS] 客户端壳层取证 ^TestGAP04EvidenceCase4ConfirmSuccess$ :: go test exit=0
+
+$ go run ./cmd/gap04-query case4-after-client-confirm
+=== case4-after-client-confirm ===
+dbPath: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+
+[device_binding] id | display_name | status | active_slot | bound_at | unbind_requested_at | unbound_at | release_reason
+a3b9cea44e22dff168f21b6641dd0e71 | GAP04-PC-A | unbound | NULL | 2026-12-20T11:23:26Z | 2026-12-20T11:23:27Z | 2026-12-20T11:23:38Z | user
+
+[session] id | device_id | created_at | last_seen_at | revoked_at | revoke_reason
+fe7bc93c0af8635459754f6098c88b8c | a3b9cea44e22dff168f21b6641dd0e71 | 2026-12-20T11:23:26Z | 2026-12-20T11:23:38Z | 2026-12-20T11:23:38Z | device_unbind
+
+ASSERT [PASS] 设备绑定表/会话表查询 case4-after-client-confirm :: go run exit=0

@@ -1,0 +1,88 @@
+# 用例⑤：解绑后旧设备会话立即 401；同键重绑 201 不撤销客户端解绑态
+baselineCommit: 1afb196
+startedAt: 2026-12-20 19:23:19 +08:00
+server: http://127.0.0.1:18090
+tempDb: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+客户端取证目录: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\client
+
+
+### case5-01 旧令牌 GET /api/device
+TIME     2026-12-20 19:23:40.197
+REQUEST  GET http://127.0.0.1:18090/api/device
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted)
+BODY     <empty>
+RESPONSE 401
+BODY     {"code":"UNAUTHORIZED","message":"authentication required"}
+
+ASSERT [PASS] 旧设备会话立即 401（GET /api/device） :: status=401 body={"code":"UNAUTHORIZED","message":"authentication required"}
+
+
+### case5-02 旧令牌 GET /api/sync/pull
+TIME     2026-12-20 19:23:40.217
+REQUEST  GET http://127.0.0.1:18090/api/sync/pull?sinceSeq=0&limit=50
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted)
+BODY     <empty>
+RESPONSE 401
+BODY     {"code":"UNAUTHORIZED","message":"authentication required"}
+
+ASSERT [PASS] 旧设备会话立即 401（GET /api/sync/pull） :: status=401 body={"code":"UNAUTHORIZED","message":"authentication required"}
+
+
+### case5-03 重新登录（显式重绑前置）
+TIME     2026-12-20 19:23:40.303
+REQUEST  POST http://127.0.0.1:18090/api/auth/login
+HEADERS  X-Api-Version: 1; Authorization: Bearer <none>; Content-Type: application/json
+BODY     {"password":"gap04-pass-2026"}
+RESPONSE 200
+BODY     {"token":"Cc4p07I5UFk0o3eqxMVwQlYYS0DSKtu_vgsT-q8motA","createdAt":"2026-12-20T11:23:40Z","owner":{"timezone":"Asia/Shanghai"}}
+
+ASSERT [PASS] 重新登录返回 200 :: status=200 body={"token":"Cc4p07I5UFk0o3eqxMVwQlYYS0DSKtu_vgsT-q8motA","createdAt":"2026-12-20T11:23:40Z","owner":{"timezone":"Asia/Shanghai"}}
+
+
+### case5-04 GET /api/device（解绑后无激活设备）
+TIME     2026-12-20 19:23:40.322
+REQUEST  GET http://127.0.0.1:18090/api/device
+HEADERS  X-Api-Version: 1; Authorization: Bearer Cc4p07I5…(redacted)
+BODY     <empty>
+RESPONSE 200
+BODY     null
+
+ASSERT [PASS] 解绑后 GET /api/device 为 null :: status=200 body=null
+
+
+### case5-05 同键重绑 bind
+TIME     2026-12-20 19:23:40.348
+REQUEST  POST http://127.0.0.1:18090/api/device/bind
+HEADERS  X-Api-Version: 1; Authorization: Bearer Cc4p07I5…(redacted); Content-Type: application/json
+BODY     {"displayName":"GAP04-PC-A","deviceKey":"gap04-device-key-A"}
+RESPONSE 201
+BODY     {"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"active","boundAt":"2026-12-20T11:23:40Z","unbindRequestedAt":null}
+
+ASSERT [PASS] 同键重绑返回 201 :: status=201 body={"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"active","boundAt":"2026-12-20T11:23:40Z","unbindRequestedAt":null}
+
+ASSERT [PASS] 同键重绑复用原设备行 :: reboundId=a3b9cea44e22dff168f21b6641dd0e71 originalId=a3b9cea44e22dff168f21b6641dd0e71
+ASSERT [PASS] 同键重绑后设备 active :: status=active
+
+$ go run ./cmd/gap04-query case5-after-same-key-rebind
+=== case5-after-same-key-rebind ===
+dbPath: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+
+[device_binding] id | display_name | status | active_slot | bound_at | unbind_requested_at | unbound_at | release_reason
+a3b9cea44e22dff168f21b6641dd0e71 | GAP04-PC-A | active | 1 | 2026-12-20T11:23:40Z | NULL | NULL | NULL
+
+[session] id | device_id | created_at | last_seen_at | revoked_at | revoke_reason
+fe7bc93c0af8635459754f6098c88b8c | a3b9cea44e22dff168f21b6641dd0e71 | 2026-12-20T11:23:26Z | 2026-12-20T11:23:38Z | 2026-12-20T11:23:38Z | device_unbind
+0d640071181e15a9a9b6b8083fe8f07a | a3b9cea44e22dff168f21b6641dd0e71 | 2026-12-20T11:23:40Z | 2026-12-20T11:23:40Z | NULL | NULL
+
+ASSERT [PASS] 设备绑定表/会话表查询 case5-after-same-key-rebind :: go run exit=0
+
+$ go test ./internal/app -run '^TestGAP04EvidenceCase5NoAutoReloginAfterRebind$' -v -count=1   # 复用用例④的客户端目录；断言 201 后 deviceUnbound 仍 true、server log 无 login/bind
+=== RUN   TestGAP04EvidenceCase5NoAutoReloginAfterRebind
+    gap04_evidence_test.go:319: GAP04_EVIDENCE case5-no-auto-relogin-after-201 {"appendedServerLog":"","bindRequests":0,"deviceUnbound":true,"enginePaused":false,"loginRequests":0,"settings":"{\n  \"serverUrl\": \"http://127.0.0.1:18090/api\",\n  \"autostart\": true,\n  \"hotkey\": \"Ctrl+Alt+Space\",\n  \"basePath\": \"/app\",\n  \"locale\": \"zh-CN\",\n  \"timezone\": \"\",\n  \"captureDraft\": \"\",\n  \"trayHintShown\": false,\n  \"consumedNotices\": [],\n  \"deviceUnbound\": true\n}\n","syncError":"\u003cnil\u003e","tokenPresent":false,"unbindConfirmRequests":0}
+--- PASS: TestGAP04EvidenceCase5NoAutoReloginAfterRebind (0.02s)
+PASS
+ok  	todo/windows/internal/app	0.187s
+
+ASSERT [PASS] 客户端壳层取证 ^TestGAP04EvidenceCase5NoAutoReloginAfterRebind$ :: go test exit=0
+ASSERT [PASS] 客户端解绑后 settings.deviceUnbound=true :: 见 41-用例4-确认解绑后客户端settings.json
+ASSERT [PASS] 客户端恢复同步后无自动登录/重绑 :: 见 51-用例5-同键重绑201后客户端settings.json

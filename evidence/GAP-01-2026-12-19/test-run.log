@@ -1,0 +1,35 @@
+=== RUN   TestGAP01IsolatedVerification
+    gap01_verify_test.go:364: setup status=201 body={"token":"jY7l7d_OnMIvPxOMnyWqAIeyzKj2DyUrsj3WiHYRS7E","createdAt":"2026-12-19T14:47:49Z","owner":{"timezone":"Asia/Shanghai"}}
+    gap01_verify_test.go:378: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\10-precondition-syncstate.json
+    gap01_verify_test.go:386: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\11-a1-parse-online.json
+    gap01_verify_test.go:395: 隔离服务端已停止（模拟断网）
+    gap01_verify_test.go:401: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\12-a1-engine-status-offline.json
+time=2026-12-19T22:47:50.236+08:00 level=WARN msg="capture parse fallback to local" code=unreachable err="无法连接，请检查服务地址或服务状态：Post \"http://127.0.0.1:18090/api/auth/login\": dial tcp 127.0.0.1:18090: connectex: No connection could be made because the target machine actively refused it."
+    gap01_verify_test.go:409: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\13-a1-parse-offline.json
+time=2026-12-19T22:47:50.301+08:00 level=INFO msg="capture queued" clientOperationId=gap01-1797691670298467400 tempId=tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353
+    gap01_verify_test.go:435: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\14-a1-commit.json
+    gap01_verify_test.go:442: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\17-a1-queue.json
+time=2026-12-19T22:47:50.320+08:00 level=INFO msg="capture deduplicated" clientOperationId=gap01-1797691670298467400 tempId=tmp_ffc8db42-d9fa-44ab-bf70-5393de1bf353
+    gap01_verify_test.go:456: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\15-a1-commit-retry-same-opid.json
+    gap01_verify_test.go:463: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\18-a1-queue-after-retry.json
+    gap01_verify_test.go:467: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\16-a1-syncstate.json
+    gap01_verify_test.go:479: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\20-a2-settings-before-restart.json
+    gap01_verify_test.go:493: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\21-a2-syncstate-after-restart.json
+    gap01_verify_test.go:503: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\22-a2-draft-after-restart.json
+    gap01_verify_test.go:507: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\24-a2-queue-after-restart.json
+    gap01_verify_test.go:514: 重启后断网状态: state=offline offline=true
+    gap01_verify_test.go:517: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\23-a2-syncstate-offline-retry.json
+    gap01_verify_test.go:531: 自动同步耗时 3.008s
+    gap01_verify_test.go:533: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\30-a3-syncstate-after-auto-sync.json
+    gap01_verify_test.go:538: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\37-a3-queue-after-auto-sync.json
+    gap01_verify_test.go:548: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\31-a3-server-tasks.json
+    gap01_verify_test.go:559: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\32-a3-replay-same-clientoperationid.json
+    gap01_verify_test.go:569: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\33-a3-server-tasks-after-replay.json
+    gap01_verify_test.go:584: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\34-a3-syncstate-after-second-restart.json
+    gap01_verify_test.go:588: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\38-a3-queue-after-second-restart.json
+    gap01_verify_test.go:592: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\35-a3-server-tasks-after-second-restart.json
+    gap01_verify_test.go:600: 证据已写入 f:\sgsgsg\todo\project\evidence\GAP-01-2026-12-19\36-a2-a3-draft-after-second-restart.json
+    gap01_verify_test.go:524: 隔离服务端已停止（模拟断网）
+--- PASS: TestGAP01IsolatedVerification (8.32s)
+PASS
+ok  	todo/windows/internal/app	8.470s

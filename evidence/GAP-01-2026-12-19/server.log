@@ -1,0 +1,25 @@
+time=2026-12-19T22:47:49.379+08:00 level=INFO msg="starting todo api" version=dev
+time=2026-12-19T22:47:49.420+08:00 level=INFO msg="database ready" path=C:\Users\ASUS\AppData\Local\Temp\gap01-2026-12-19\api\gap01-todo.db schema_version=1
+time=2026-12-19T22:47:49.422+08:00 level=INFO msg=listening addr=127.0.0.1:18090 openapi=f:\sgsgsg\todo\project\openapi\openapi.yaml
+time=2026-12-19T22:47:49.576+08:00 level=INFO msg="http request" method=GET path=/api/bootstrap status=200 duration=0s
+time=2026-12-19T22:47:49.637+08:00 level=INFO msg="http request" method=POST path=/api/setup status=201 duration=60ms
+time=2026-12-19T22:47:49.721+08:00 level=INFO msg="http request" method=POST path=/api/auth/login status=200 duration=58ms
+time=2026-12-19T22:47:49.722+08:00 level=INFO msg="http request" method=POST path=/api/device/bind status=201 duration=0s
+time=2026-12-19T22:47:49.725+08:00 level=INFO msg="http request" method=GET path=/api/sync/pull status=200 duration=1ms
+time=2026-12-19T22:47:49.731+08:00 level=INFO msg="http request" method=GET path=/api/device status=200 duration=0s
+time=2026-12-19T22:47:49.732+08:00 level=INFO msg="http request" method=GET path=/api/sync/pull status=200 duration=1ms
+time=2026-12-19T22:47:49.962+08:00 level=INFO msg="http request" method=POST path=/api/auth/login status=200 duration=50ms
+time=2026-12-19T22:47:49.962+08:00 level=INFO msg="http request" method=POST path=/api/capture/parse status=200 duration=0s
+time=2026-12-19T22:47:53.622+08:00 level=INFO msg="starting todo api" version=dev
+time=2026-12-19T22:47:53.661+08:00 level=INFO msg="database ready" path=C:\Users\ASUS\AppData\Local\Temp\gap01-2026-12-19\api\gap01-todo.db schema_version=1
+time=2026-12-19T22:47:53.663+08:00 level=INFO msg=listening addr=127.0.0.1:18090 openapi=f:\sgsgsg\todo\project\openapi\openapi.yaml
+time=2026-12-19T22:47:53.817+08:00 level=INFO msg="http request" method=GET path=/api/bootstrap status=200 duration=0s
+time=2026-12-19T22:47:56.588+08:00 level=INFO msg="http request" method=GET path=/api/device status=200 duration=0s
+time=2026-12-19T22:47:56.590+08:00 level=INFO msg="http request" method=POST path=/api/sync/push status=200 duration=1ms
+time=2026-12-19T22:47:56.592+08:00 level=INFO msg="http request" method=GET path=/api/sync/pull status=200 duration=1ms
+time=2026-12-19T22:47:56.828+08:00 level=INFO msg="http request" method=GET path=/api/tasks status=200 duration=0s
+time=2026-12-19T22:47:56.830+08:00 level=INFO msg="http request" method=POST path=/api/sync/push status=200 duration=1ms
+time=2026-12-19T22:47:56.832+08:00 level=INFO msg="http request" method=GET path=/api/tasks status=200 duration=0s
+time=2026-12-19T22:47:57.045+08:00 level=INFO msg="http request" method=GET path=/api/tasks status=200 duration=1ms
+time=2026-12-19T22:47:57.045+08:00 level=INFO msg="http request" method=GET path=/api/device status=200 duration=1ms
+time=2026-12-19T22:47:57.046+08:00 level=INFO msg="http request" method=GET path=/api/sync/pull status=200 duration=1ms

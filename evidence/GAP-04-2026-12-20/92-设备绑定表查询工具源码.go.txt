@@ -1,0 +1,84 @@
+// 一次性取证工具：只读打印 device_binding 与 session 表；取证结束后删除。
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+func main() {
+	path := os.Getenv("TODO_DB_PATH")
+	label := "db-dump"
+	if len(os.Args) > 1 {
+		label = os.Args[1]
+	}
+	if path == "" {
+		fmt.Fprintln(os.Stderr, "TODO_DB_PATH is required")
+		os.Exit(2)
+	}
+
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		fail("open database", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	fmt.Printf("=== %s ===\n", label)
+	fmt.Printf("dbPath: %s\n", path)
+	fmt.Println()
+	fmt.Println("[device_binding] id | display_name | status | active_slot | bound_at | unbind_requested_at | unbound_at | release_reason")
+	rows, err := db.QueryContext(ctx, `SELECT id, display_name, status, ifnull(active_slot, 'NULL'),
+		bound_at, ifnull(unbind_requested_at, 'NULL'), ifnull(unbound_at, 'NULL'), ifnull(release_reason, 'NULL')
+		FROM device_binding ORDER BY bound_at`)
+	if err != nil {
+		fail("query device_binding", err)
+	}
+	for rows.Next() {
+		var (
+			id, name, status, slot, boundAt, requestedAt, unboundAt, reason string
+		)
+		if err := rows.Scan(&id, &name, &status, &slot, &boundAt, &requestedAt, &unboundAt, &reason); err != nil {
+			fail("scan device_binding", err)
+		}
+		fmt.Printf("%s | %s | %s | %s | %s | %s | %s | %s\n",
+			id, name, status, slot, boundAt, requestedAt, unboundAt, reason)
+	}
+	if err := rows.Err(); err != nil {
+		fail("iterate device_binding", err)
+	}
+	rows.Close()
+
+	fmt.Println()
+	fmt.Println("[session] id | device_id | created_at | last_seen_at | revoked_at | revoke_reason")
+	sessions, err := db.QueryContext(ctx, `SELECT id, ifnull(device_id, 'NULL'), created_at, last_seen_at,
+		ifnull(revoked_at, 'NULL'), ifnull(revoke_reason, 'NULL')
+		FROM session ORDER BY created_at`)
+	if err != nil {
+		fail("query session", err)
+	}
+	for sessions.Next() {
+		var (
+			id, deviceID, createdAt, lastSeenAt, revokedAt, reason string
+		)
+		if err := sessions.Scan(&id, &deviceID, &createdAt, &lastSeenAt, &revokedAt, &reason); err != nil {
+			fail("scan session", err)
+		}
+		fmt.Printf("%s | %s | %s | %s | %s | %s\n",
+			id, deviceID, createdAt, lastSeenAt, revokedAt, reason)
+	}
+	if err := sessions.Err(); err != nil {
+		fail("iterate session", err)
+	}
+	sessions.Close()
+}
+
+func fail(action string, err error) {
+	fmt.Fprintf(os.Stderr, "%s: %v\n", action, err)
+	os.Exit(1)
+}

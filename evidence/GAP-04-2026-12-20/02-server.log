@@ -1,0 +1,17 @@
+time=2026-12-20T19:23:25.845+08:00 level=INFO msg="starting todo api" version=dev
+time=2026-12-20T19:23:25.891+08:00 level=INFO msg="database ready" path=C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db schema_version=1
+time=2026-12-20T19:23:25.896+08:00 level=INFO msg=listening addr=127.0.0.1:18090 openapi=f:\sgsgsg\todo\project\openapi\openapi.yaml
+time=2026-12-20T19:23:26.095+08:00 level=INFO msg="http request" method=GET path=/api/healthz status=200 duration=0s
+time=2026-12-20T19:23:26.216+08:00 level=INFO msg="http request" method=POST path=/api/setup status=201 duration=71ms
+time=2026-12-20T19:23:26.253+08:00 level=INFO msg="http request" method=POST path=/api/device/bind status=201 duration=1ms
+time=2026-12-20T19:23:27.492+08:00 level=INFO msg="http request" method=GET path=/api/device status=200 duration=0s
+time=2026-12-20T19:23:27.515+08:00 level=INFO msg="http request" method=POST path=/api/device/unbind-requests status=202 duration=1ms
+time=2026-12-20T19:23:27.558+08:00 level=INFO msg="http request" method=GET path=/api/device status=200 duration=0s
+time=2026-12-20T19:23:28.748+08:00 level=INFO msg="http request" method=POST path=/api/device/unbind-confirmations status=409 duration=0s
+time=2026-12-20T19:23:28.777+08:00 level=INFO msg="http request" method=GET path=/api/device status=200 duration=0s
+time=2026-12-20T19:23:38.371+08:00 level=INFO msg="http request" method=POST path=/api/device/unbind-confirmations status=204 duration=1ms
+time=2026-12-20T19:23:40.196+08:00 level=INFO msg="http request" method=GET path=/api/device status=401 duration=0s
+time=2026-12-20T19:23:40.215+08:00 level=INFO msg="http request" method=GET path=/api/sync/pull status=401 duration=0s
+time=2026-12-20T19:23:40.301+08:00 level=INFO msg="http request" method=POST path=/api/auth/login status=200 duration=64ms
+time=2026-12-20T19:23:40.321+08:00 level=INFO msg="http request" method=GET path=/api/device status=200 duration=0s
+time=2026-12-20T19:23:40.346+08:00 level=INFO msg="http request" method=POST path=/api/device/bind status=201 duration=0s

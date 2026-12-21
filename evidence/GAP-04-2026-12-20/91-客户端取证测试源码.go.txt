@@ -1,0 +1,342 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"todo/windows/internal/config"
+	"todo/windows/internal/connection"
+	"todo/windows/internal/credentials"
+	"todo/windows/internal/localdb"
+	"todo/windows/internal/syncengine"
+)
+
+// 本文件是一次性取证用测试，不属于产品代码；取证结束后删除。
+// 运行：go test ./internal/app -run 'TestGAP04Evidence' -v -count=1
+// Case4/Case5 需要 GAP04_SERVER_URL / GAP04_DEVICE_TOKEN / GAP04_PASSWORD /
+// GAP04_DEVICE_KEY / GAP04_SERVER_LOG / GAP04_CLIENT_DIR / GAP04_EVIDENCE_OUT。
+
+func logGap04Evidence(t *testing.T, step string, value any) {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("marshal evidence %s: %v", step, err)
+	}
+	t.Logf("GAP04_EVIDENCE %s %s", step, data)
+}
+
+func readSettingsFile(t *testing.T, dir string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		return "<read settings.json failed: " + err.Error() + ">"
+	}
+	return string(data)
+}
+
+func deviceTokenPresent(app *App) bool {
+	_, err := credentials.LoadDeviceToken(app.dataDir)
+	return err == nil
+}
+
+func writeEvidenceFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("create evidence dir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write evidence file %s: %v", path, err)
+	}
+}
+
+func gap04Env(t *testing.T) map[string]string {
+	t.Helper()
+	values := map[string]string{
+		"serverURL":   strings.TrimSpace(os.Getenv("GAP04_SERVER_URL")),
+		"token":       strings.TrimSpace(os.Getenv("GAP04_DEVICE_TOKEN")),
+		"password":    os.Getenv("GAP04_PASSWORD"),
+		"deviceKey":   strings.TrimSpace(os.Getenv("GAP04_DEVICE_KEY")),
+		"serverLog":   strings.TrimSpace(os.Getenv("GAP04_SERVER_LOG")),
+		"clientDir":   strings.TrimSpace(os.Getenv("GAP04_CLIENT_DIR")),
+		"evidenceOut": strings.TrimSpace(os.Getenv("GAP04_EVIDENCE_OUT")),
+	}
+	for key, value := range values {
+		if value == "" {
+			t.Skipf("GAP04_* 环境变量未设置（%s），跳过真实服务端用例", key)
+		}
+	}
+	return values
+}
+
+// openGap04App 在指定目录打开客户端壳层状态（不删除目录，便于跨测试复用解绑态）。
+func openGap04App(t *testing.T, dir string) *App {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir client dir: %v", err)
+	}
+	settings, err := config.Open(dir)
+	if err != nil {
+		t.Fatalf("config.Open() error = %v", err)
+	}
+	database, err := localdb.Open(filepath.Join(dir, "local.db"))
+	if err != nil {
+		t.Fatalf("localdb.Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	return &App{
+		dataDir:  dir,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		settings: settings,
+		db:       database,
+	}
+}
+
+// newGap04Engine 按正式壳层口径装配同步引擎：deviceUnbound=true 时不得自动登录/绑定。
+func newGap04Engine(app *App, password, deviceKey string) *syncengine.Engine {
+	return syncengine.New(syncengine.Options{
+		DB:         app.db,
+		Client:     app.conn,
+		ServerURL:  func() string { return strings.TrimSpace(app.settings.Snapshot().ServerURL) },
+		Password:   func() (string, error) { return credentials.Load(app.dataDir) },
+		DeviceKey:  deviceKey,
+		DeviceName: "GAP04 隔离客户端",
+		TokenStore: deviceTokenStore{dir: app.dataDir},
+		Location:   time.UTC,
+		DeviceUnbound: func() bool {
+			return app.settings.Snapshot().DeviceUnbound
+		},
+	})
+}
+
+// TestGAP04EvidenceCase2LocalBlock 覆盖用例②：本地有积压或草稿时确认解绑被本地阻断，
+// 且不向服务端发出解绑请求。httptest 服务端记录命中的请求数。
+func TestGAP04EvidenceCase2LocalBlock(t *testing.T) {
+	server, hits, _ := newUnbindServer(t, http.StatusNoContent, "")
+	app := newUnbindTestApp(t, server.URL)
+	ctx := context.Background()
+
+	enqueueUnbindTestOp(t, app)
+	stats, err := app.db.QueueStats(ctx)
+	if err != nil {
+		t.Fatalf("QueueStats() error = %v", err)
+	}
+	logGap04Evidence(t, "case2-queue-before", map[string]any{
+		"queueStats":    stats,
+		"draft":         app.settings.CaptureDraft(),
+		"serverHits":    atomic.LoadInt32(hits),
+		"deviceUnbound": app.isDeviceUnbound(),
+	})
+
+	result, err := app.ConfirmUnbind(ctx)
+	if err != nil {
+		t.Fatalf("ConfirmUnbind() with pending queue error = %v", err)
+	}
+	statsAfter, err := app.db.QueueStats(ctx)
+	if err != nil {
+		t.Fatalf("QueueStats() after blocked confirm error = %v", err)
+	}
+	logGap04Evidence(t, "case2-queue-blocked", map[string]any{
+		"result":        result,
+		"queueStats":    statsAfter,
+		"draft":         app.settings.CaptureDraft(),
+		"serverHits":    atomic.LoadInt32(hits),
+		"deviceUnbound": app.isDeviceUnbound(),
+		"enginePaused":  app.engine.Paused(),
+	})
+	if atomic.LoadInt32(hits) != 0 {
+		t.Fatalf("积压阻断不得发出请求，serverHits = %d", atomic.LoadInt32(hits))
+	}
+	payload, ok := result.(map[string]any)
+	if !ok || payload["blocked"] != true || payload["reason"] != "LOCAL_DATA_PENDING" {
+		t.Fatalf("unexpected blocked result: %+v", result)
+	}
+	if payload["pendingCount"] != 1 {
+		t.Fatalf("pendingCount = %+v, want 1", payload["pendingCount"])
+	}
+
+	ops, err := app.db.PendingOperations(ctx, 10)
+	if err != nil || len(ops) == 0 {
+		t.Fatalf("PendingOperations() = %v, err = %v", ops, err)
+	}
+	for _, op := range ops {
+		if err := app.db.DeleteOperation(ctx, op.ID); err != nil {
+			t.Fatalf("DeleteOperation() error = %v", err)
+		}
+	}
+	if err := app.settings.SetCaptureDraft("明天 19:00 #课程 复习"); err != nil {
+		t.Fatalf("SetCaptureDraft() error = %v", err)
+	}
+	statsDraft, err := app.db.QueueStats(ctx)
+	if err != nil {
+		t.Fatalf("QueueStats() before draft case error = %v", err)
+	}
+	result, err = app.ConfirmUnbind(ctx)
+	if err != nil {
+		t.Fatalf("ConfirmUnbind() with draft error = %v", err)
+	}
+	logGap04Evidence(t, "case2-draft-blocked", map[string]any{
+		"result":        result,
+		"queueStats":    statsDraft,
+		"draft":         app.settings.CaptureDraft(),
+		"serverHits":    atomic.LoadInt32(hits),
+		"deviceUnbound": app.isDeviceUnbound(),
+		"enginePaused":  app.engine.Paused(),
+	})
+	if atomic.LoadInt32(hits) != 0 {
+		t.Fatalf("草稿阻断不得发出请求，serverHits = %d", atomic.LoadInt32(hits))
+	}
+	payload, ok = result.(map[string]any)
+	if !ok || payload["blocked"] != true || payload["hasDraft"] != true {
+		t.Fatalf("unexpected draft blocked result: %+v", result)
+	}
+	if app.settings.CaptureDraft() == "" {
+		t.Fatal("阻断后草稿必须原样保留")
+	}
+}
+
+// TestGAP04EvidenceCase3ServerRejectionMapping 覆盖用例③的客户端侧：服务端
+// 409 LOCAL_DATA_PENDING 时壳层按本地积压引导返回 blocked，且恢复同步、不持久化解绑态。
+func TestGAP04EvidenceCase3ServerRejectionMapping(t *testing.T) {
+	server, hits, body := newUnbindServer(t, http.StatusConflict, "LOCAL_DATA_PENDING")
+	app := newUnbindTestApp(t, server.URL)
+
+	result, err := app.ConfirmUnbind(context.Background())
+	if err != nil {
+		t.Fatalf("ConfirmUnbind() error = %v", err)
+	}
+	logGap04Evidence(t, "case3-client-mapping", map[string]any{
+		"result":        result,
+		"requestBody":   *body,
+		"serverHits":    atomic.LoadInt32(hits),
+		"deviceUnbound": app.isDeviceUnbound(),
+		"enginePaused":  app.engine.Paused(),
+	})
+	payload, ok := result.(map[string]any)
+	if !ok || payload["blocked"] != true || payload["reason"] != "LOCAL_DATA_PENDING" {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if app.engine.Paused() {
+		t.Fatal("服务端驳回后必须恢复同步")
+	}
+	if app.isDeviceUnbound() {
+		t.Fatal("服务端驳回不得持久化解绑态")
+	}
+}
+
+// TestGAP04EvidenceCase4ConfirmSuccess 覆盖用例④的客户端侧：队列/草稿为空时以
+// true/true 断言对隔离服务端确认解绑（204），删除设备令牌并持久化 deviceUnbound。
+func TestGAP04EvidenceCase4ConfirmSuccess(t *testing.T) {
+	env := gap04Env(t)
+	app := openGap04App(t, env["clientDir"])
+	app.conn = connection.New()
+	if err := app.SaveConnection(env["serverURL"], env["password"]); err != nil {
+		t.Fatalf("SaveConnection() error = %v", err)
+	}
+	if err := credentials.SaveDeviceToken(app.dataDir, env["token"]); err != nil {
+		t.Fatalf("SaveDeviceToken() error = %v", err)
+	}
+	app.engine = newGap04Engine(app, env["password"], env["deviceKey"])
+
+	ctx := context.Background()
+	stats, err := app.db.QueueStats(ctx)
+	if err != nil {
+		t.Fatalf("QueueStats() error = %v", err)
+	}
+	logGap04Evidence(t, "case4-client-before-confirm", map[string]any{
+		"serverUrl":     app.settings.Snapshot().ServerURL,
+		"queueStats":    stats,
+		"draft":         app.settings.CaptureDraft(),
+		"tokenPresent":  deviceTokenPresent(app),
+		"deviceUnbound": app.isDeviceUnbound(),
+		"enginePaused":  app.engine.Paused(),
+		"settings":      readSettingsFile(t, app.dataDir),
+	})
+
+	result, err := app.ConfirmUnbind(ctx)
+	if err != nil {
+		t.Fatalf("ConfirmUnbind() error = %v", err)
+	}
+	settingsAfter := readSettingsFile(t, app.dataDir)
+	writeEvidenceFile(t, filepath.Join(env["evidenceOut"], "41-用例4-确认解绑后客户端settings.json"), settingsAfter)
+	logGap04Evidence(t, "case4-client-after-confirm", map[string]any{
+		"result":        result,
+		"tokenPresent":  deviceTokenPresent(app),
+		"deviceUnbound": app.isDeviceUnbound(),
+		"enginePaused":  app.engine.Paused(),
+		"settings":      settingsAfter,
+	})
+	payload, ok := result.(map[string]any)
+	if !ok || payload["confirmed"] != true {
+		t.Fatalf("确认解绑未成功: %+v", result)
+	}
+	if !app.isDeviceUnbound() {
+		t.Fatal("解绑成功后必须持久化 deviceUnbound=true")
+	}
+	if deviceTokenPresent(app) {
+		t.Fatal("解绑成功后必须删除本地设备令牌")
+	}
+	if !app.engine.Paused() {
+		t.Fatal("解绑成功后同步引擎必须保持暂停")
+	}
+}
+
+// TestGAP04EvidenceCase5NoAutoReloginAfterRebind 覆盖用例⑤的客户端侧：服务端已
+// 同键重绑返回 201 之后，客户端仍保持解绑态，恢复同步也不得自动登录/重绑。
+func TestGAP04EvidenceCase5NoAutoReloginAfterRebind(t *testing.T) {
+	env := gap04Env(t)
+	app := openGap04App(t, env["clientDir"])
+	if !app.isDeviceUnbound() {
+		t.Fatalf("前置不满足：settings.deviceUnbound 应为 true，实际 %s", readSettingsFile(t, app.dataDir))
+	}
+	app.conn = connection.New()
+	app.engine = newGap04Engine(app, env["password"], env["deviceKey"])
+
+	offset := int64(0)
+	if data, err := os.ReadFile(env["serverLog"]); err == nil {
+		offset = int64(len(data))
+	}
+	app.engine.Resume()
+	syncErr := app.engine.SyncNow(context.Background())
+	appended := ""
+	if data, err := os.ReadFile(env["serverLog"]); err == nil && int64(len(data)) >= offset {
+		appended = string(data[offset:])
+	}
+	syncErrText := "<nil>"
+	if syncErr != nil {
+		syncErrText = syncErr.Error()
+	}
+	settingsAfter := readSettingsFile(t, app.dataDir)
+	writeEvidenceFile(t, filepath.Join(env["evidenceOut"], "51-用例5-同键重绑201后客户端settings.json"), settingsAfter)
+	logGap04Evidence(t, "case5-no-auto-relogin-after-201", map[string]any{
+		"syncError":             syncErrText,
+		"deviceUnbound":         app.isDeviceUnbound(),
+		"enginePaused":          app.engine.Paused(),
+		"tokenPresent":          deviceTokenPresent(app),
+		"appendedServerLog":     appended,
+		"loginRequests":         strings.Count(appended, "/api/auth/login"),
+		"bindRequests":          strings.Count(appended, "/api/device/bind"),
+		"unbindConfirmRequests": strings.Count(appended, "/api/device/unbind-confirmations"),
+		"settings":              settingsAfter,
+	})
+	if strings.Contains(appended, "/api/auth/login") {
+		t.Fatal("解绑后同步引擎不得自动登录")
+	}
+	if strings.Contains(appended, "/api/device/bind") {
+		t.Fatal("解绑后同步引擎不得自动重绑")
+	}
+	if !app.isDeviceUnbound() {
+		t.Fatal("服务端同键重绑 201 不得撤销本地解绑态")
+	}
+	if deviceTokenPresent(app) {
+		t.Fatal("未显式重新绑定前不得重新保存设备令牌")
+	}
+}

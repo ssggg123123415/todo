@@ -1,0 +1,87 @@
+# 用例①：requestUnbind 返回 202，设备进入 pending_unbind
+baselineCommit: 1afb196
+startedAt: 2026-12-20 19:23:19 +08:00
+server: http://127.0.0.1:18090
+tempDb: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+客户端取证目录: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\client
+
+
+### case1-01 setup
+TIME     2026-12-20 19:23:26.219
+REQUEST  POST http://127.0.0.1:18090/api/setup
+HEADERS  X-Api-Version: 1; Authorization: Bearer <none>; Content-Type: application/json
+BODY     {"timezone":"Asia/Shanghai","confirmPassword":"gap04-pass-2026","password":"gap04-pass-2026"}
+RESPONSE 201
+BODY     {"token":"kwZmb9cpjt3FwNVg7RhutGJQwjTkr2icFJ757qOiERY","createdAt":"2026-12-20T11:23:26Z","owner":{"timezone":"Asia/Shanghai"}}
+
+ASSERT [PASS] setup 返回 201 :: status=201 body={"token":"kwZmb9cpjt3FwNVg7RhutGJQwjTkr2icFJ757qOiERY","createdAt":"2026-12-20T11:23:26Z","owner":{"timezone":"Asia/Shanghai"}}
+
+
+### case1-02 bind device
+TIME     2026-12-20 19:23:26.260
+REQUEST  POST http://127.0.0.1:18090/api/device/bind
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted); Content-Type: application/json
+BODY     {"displayName":"GAP04-PC-A","deviceKey":"gap04-device-key-A"}
+RESPONSE 201
+BODY     {"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"active","boundAt":"2026-12-20T11:23:26Z","unbindRequestedAt":null}
+
+ASSERT [PASS] bind 返回 201 :: status=201 body={"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"active","boundAt":"2026-12-20T11:23:26Z","unbindRequestedAt":null}
+
+ASSERT [PASS] 绑定后设备状态 active :: status=active
+
+$ go run ./cmd/gap04-query case1-after-bind
+=== case1-after-bind ===
+dbPath: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+
+[device_binding] id | display_name | status | active_slot | bound_at | unbind_requested_at | unbound_at | release_reason
+a3b9cea44e22dff168f21b6641dd0e71 | GAP04-PC-A | active | 1 | 2026-12-20T11:23:26Z | NULL | NULL | NULL
+
+[session] id | device_id | created_at | last_seen_at | revoked_at | revoke_reason
+fe7bc93c0af8635459754f6098c88b8c | a3b9cea44e22dff168f21b6641dd0e71 | 2026-12-20T11:23:26Z | 2026-12-20T11:23:26Z | NULL | NULL
+
+ASSERT [PASS] 设备绑定表/会话表查询 case1-after-bind :: go run exit=0
+
+### case1-03 GET /api/device（解绑前）
+TIME     2026-12-20 19:23:27.493
+REQUEST  GET http://127.0.0.1:18090/api/device
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted)
+BODY     <empty>
+RESPONSE 200
+BODY     {"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"active","boundAt":"2026-12-20T11:23:26Z","unbindRequestedAt":null}
+
+ASSERT [PASS] 解绑前 GET /api/device 为 active :: status=200 deviceStatus=active
+
+### case1-04 requestUnbind
+TIME     2026-12-20 19:23:27.515
+REQUEST  POST http://127.0.0.1:18090/api/device/unbind-requests
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted)
+BODY     <empty>
+RESPONSE 202
+BODY     {"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"pending_unbind","boundAt":"2026-12-20T11:23:26Z","unbindRequestedAt":"2026-12-20T11:23:27Z"}
+
+ASSERT [PASS] requestUnbind 返回 202 :: status=202 body={"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"pending_unbind","boundAt":"2026-12-20T11:23:26Z","unbindRequestedAt":"2026-12-20T11:23:27Z"}
+
+ASSERT [PASS] requestUnbind 响应 status=pending_unbind :: status=pending_unbind
+ASSERT [PASS] requestUnbind 响应 unbindRequestedAt 非空 :: unbindRequestedAt=12/20/2026 11:23:27
+
+### case1-05 GET /api/device（解绑请求后）
+TIME     2026-12-20 19:23:27.559
+REQUEST  GET http://127.0.0.1:18090/api/device
+HEADERS  X-Api-Version: 1; Authorization: Bearer kwZmb9cp…(redacted)
+BODY     <empty>
+RESPONSE 200
+BODY     {"id":"a3b9cea44e22dff168f21b6641dd0e71","displayName":"GAP04-PC-A","platform":"windows","status":"pending_unbind","boundAt":"2026-12-20T11:23:26Z","unbindRequestedAt":"2026-12-20T11:23:27Z"}
+
+ASSERT [PASS] 设备保持 pending_unbind :: status=200 deviceStatus=pending_unbind
+
+$ go run ./cmd/gap04-query case1-after-request-unbind
+=== case1-after-request-unbind ===
+dbPath: C:\Users\ASUS\AppData\Local\Temp\gap04-2026-12-20\gap04-todo.db
+
+[device_binding] id | display_name | status | active_slot | bound_at | unbind_requested_at | unbound_at | release_reason
+a3b9cea44e22dff168f21b6641dd0e71 | GAP04-PC-A | pending_unbind | 1 | 2026-12-20T11:23:26Z | 2026-12-20T11:23:27Z | NULL | NULL
+
+[session] id | device_id | created_at | last_seen_at | revoked_at | revoke_reason
+fe7bc93c0af8635459754f6098c88b8c | a3b9cea44e22dff168f21b6641dd0e71 | 2026-12-20T11:23:26Z | 2026-12-20T11:23:27Z | NULL | NULL
+
+ASSERT [PASS] 设备绑定表/会话表查询 case1-after-request-unbind :: go run exit=0
