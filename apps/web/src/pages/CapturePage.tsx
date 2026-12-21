@@ -11,6 +11,7 @@ import type {
 import { t } from '../i18n/messages';
 import { Link } from '../router/RouterProvider';
 import { tasksPath } from '../router/paths';
+import { captureCommitDisabled } from '../utils/captureCommit';
 import { errorInfo, fieldError } from '../utils/errorText';
 import { priorityLabel } from '../utils/labels';
 import { useAsync } from '../utils/useAsync';
@@ -143,7 +144,7 @@ function draftReason(response: CaptureCommitResult, source?: string): string {
 }
 
 export function CapturePage({ compact = false }: { compact?: boolean }) {
-  const { readOnly, showNotice, hostKind, callHost } = useHost();
+  const { readOnly, readOnlyReason, showNotice, hostKind, callHost } = useHost();
   const isDesktop = hostKind !== 'browser';
   const catalogs = useAsync(async () => {
     const [workspaces, projects] = await Promise.all([api.listWorkspaces(), api.listProjects()]);
@@ -408,6 +409,16 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
 
   const isTask = parseResult?.module === 'tasks';
   const commitInfo = commitError ? errorInfo(commitError) : null;
+  // T1：离线只读不阻断本地入队桥，其余只读（版本不兼容、恢复中、解绑等）保持禁用。
+  const commitDisabled = captureCommitDisabled({
+    hostKind,
+    readOnly,
+    readOnlyReason,
+    committing,
+    moduleEnabled: parseResult?.moduleEnabled !== false,
+    projectRequired,
+    projectId,
+  });
   const projectOptions = catalogs.data?.projects ?? [];
   const TASK_RENDERED = new Set(['title', 'dueDate', 'dueTime', 'priority', 'projectName']);
   const FINANCE_RENDERED = new Set(['type', 'amountCents', 'content', 'category', 'occurredAt']);
@@ -745,12 +756,7 @@ export function CapturePage({ compact = false }: { compact?: boolean }) {
                 type="button"
                 className="btn btn-primary"
                 onClick={() => void handleCommit()}
-                disabled={
-                  readOnly ||
-                  committing ||
-                  parseResult.moduleEnabled === false ||
-                  (projectRequired && !projectId)
-                }
+                disabled={commitDisabled}
               >
                 {committing ? t('capture.committing') : t('capture.commit')}
               </button>
